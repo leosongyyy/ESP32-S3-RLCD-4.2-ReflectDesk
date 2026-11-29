@@ -666,22 +666,39 @@ bool bytes_contains(const uint8_t *p, int n, const char *lit)
     return false;
 }
 
+// 跳过行首缩进空白和 epub 常见的章节装饰符（§ ※ ◆ ★ ☆）。
+// 部分网络 epub（如 SoBooKs 版《三体》）标题写成「§§第一章 ……」，
+// 不跳过这些前缀就匹配不到「第X章」，目录会全空。
+// 返回要跳过的字节数，build_toc 也据此把装饰符从目录标题里去掉。
+int chapter_prefix_skip(const uint8_t *p, int n)
+{
+    int k = 0;
+    for (;;) {
+        if (n - k > 0 && (p[k] == ' ' || p[k] == '\t')) { ++k; continue; }
+        if (n - k >= 3 && std::memcmp(p + k, "\xE3\x80\x80", 3) == 0) { k += 3; continue; } // 全角空格
+        if (n - k >= 2 && std::memcmp(p + k, "\xC2\xA7", 2) == 0) { k += 2; continue; }      // §
+        if (n - k >= 3 && std::memcmp(p + k, "\xE2\x80\xBB", 3) == 0) { k += 3; continue; }  // ※
+        if (n - k >= 3 && std::memcmp(p + k, "\xE2\x97\x86", 3) == 0) { k += 3; continue; }  // ◆
+        if (n - k >= 3 && std::memcmp(p + k, "\xE2\x98\x85", 3) == 0) { k += 3; continue; }  // ★
+        if (n - k >= 3 && std::memcmp(p + k, "\xE2\x98\x86", 3) == 0) { k += 3; continue; }  // ☆
+        break;
+    }
+    return k;
+}
+
 // 章节标题判定。宁可漏判也不要把正文段当标题，所以三条硬条件同时满足才算：
 //   1) 整行以换行结束（gap），说明它本身就是独立的一行，不是折行产物；
-//   2) 不超过 72 字节（24 个汉字），标题一般不会更长；
+//   2) 不超过 120 字节（40 个汉字），标题一般不会更长；
 //   3) 不以句读标点收尾，正文句子常带。
 bool is_chapter_head(const uint8_t *p, int n, bool gap)
 {
-    if (!gap || n <= 0 || n > 72) return false;
+    if (!gap || n <= 0 || n > 120) return false;
     static const char *const kEnds[] = {"。", "？", "！", "，", "、", "；", "：", "…"};
     for (const char *e : kEnds)
         if (bytes_ends_with(p, n, e)) return false;
-    // 行首空白（缩进）跳过后再判
-    for (;;) {
-        if (n > 0 && (*p == ' ' || *p == '\t')) { ++p; --n; continue; }
-        if (n >= 3 && std::memcmp(p, "\xE3\x80\x80", 3) == 0) { p += 3; n -= 3; continue; }
-        break;
-    }
+    const int skip = chapter_prefix_skip(p, n);
+    p += skip;
+    n -= skip;
     if (n <= 0) return false;
 
     static const char *const kPrefix[] = {"序章", "序言", "序",   "楔子", "引子",
@@ -760,6 +777,30 @@ bool ensure_toc_cap(int need)
     return true;
 }
 
+// pos 处是空白字符就返回其字节数，否则 0。忽略半角/全角空格差异用于目录去重。
+int ws_bytes(const uint8_t *p, int pos, int n)
+{
+    if (pos >= n) return 0;
+    const uint8_t c = p[pos];
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') return 1;
+    if (c == 0xE3 && pos + 2 < n && p[pos + 1] == 0x80 && p[pos + 2] == 0x80) return 3;
+    return 0;
+}
+
+// 两个目录标题是否同一章，忽略空白（「第二章 台 球」与「第二章 台　球」算同一章）。
+bool toc_title_equal(const TocEntry &a, const TocEntry &b)
+{
+    const uint8_t *pa = s_text + a.off, *pb = s_text + b.off;
+    int ia = 0, ib = 0;
+    for (;;) {
+        int w = ws_bytes(pa, ia, a.len); while (w) { ia += w; w = ws_bytes(pa, ia, a.len); }
+        w = ws_bytes(pb, ib, b.len);     while (w) { ib += w; w = ws_bytes(pb, ib, b.len); }
+        if (ia >= a.len || ib >= b.len) return ia >= a.len && ib >= b.len;
+        if (pa[ia] != pb[ib]) return false;
+        ++ia; ++ib;
+    }
+}
+
 void build_toc()
 {
     s_toc_count = 0;
@@ -769,9 +810,23 @@ void build_toc()
         if (!ln.gap) continue;
         const uint8_t *p = s_text + ln.off;
         if (!is_chapter_head(p, ln.len, ln.gap != 0)) continue;
+        // 去掉行首装饰符，让目录标题显示「第一章 ……」而不是「§§第一章 ……」。
+        const int skip = chapter_prefix_skip(p, ln.len);
+        TocEntry ne{ln.off + static_cast<uint32_t>(skip),
+                    static_cast<uint16_t>(ln.len - skip),
+                    static_cast<uint16_t>(page_of_line(i))};
+        // 书前目录页里的章节列表也会被识别成标题，与正文真标题重复。
+        // 按标题去重，扫描按行顺序走，后出现的页码更大，直接覆盖保留正文那条。
+        int dup = -1;
+        for (int k = 0; k < s_toc_count; ++k) {
+            if (toc_title_equal(s_toc[k], ne)) { dup = k; break; }
+        }
+        if (dup >= 0) {
+            s_toc[dup] = ne;
+            continue;
+        }
         if (s_toc_count >= s_toc_cap && !ensure_toc_cap(s_toc_count + 1)) break;
-        s_toc[s_toc_count++] = TocEntry{ln.off, ln.len,
-                                        static_cast<uint16_t>(page_of_line(i))};
+        s_toc[s_toc_count++] = ne;
     }
     ESP_LOGI(kTag, "toc: %d entries", s_toc_count);
     if (s_toc_count > 0) {
@@ -1624,27 +1679,6 @@ void book_store_startup_selfcheck(void)
                     ea.free_fn(er.text);
                 } else {
                     ESP_LOGW(kTag, "selfcheck epub [%d] %s FAILED: %s", i, m->file, ediag);
-                }
-                // 真实开书验证（临时）：走完整 book_store_open → 排版分页，确认不崩。
-                {
-                    constexpr bool kEpubOpenSelfcheck = false;
-                    if constexpr (kEpubOpenSelfcheck) {
-                        const int64_t t1 = esp_timer_get_time();
-                        if (book_store_open(i)) {
-                            char line[128];
-                            ESP_LOGI(kTag, "selfcheck epub OPEN ok: %d pages, %lld ms",
-                                     book_store_page_count(),
-                                     static_cast<long long>((esp_timer_get_time() - t1) / 1000));
-                            const int lines = book_store_page_lines(0);
-                            for (int q = 0; q < lines && q < 3; ++q) {
-                                book_store_copy_line(0, q, line, sizeof(line), nullptr);
-                                ESP_LOGI(kTag, "  > %s", line);
-                            }
-                            book_store_close();
-                        } else {
-                            ESP_LOGW(kTag, "selfcheck epub OPEN failed: %s", book_store_diagnostic());
-                        }
-                    }
                 }
                 break;   // 只干跑第一本 epub，避免开机做太多解压
             }
