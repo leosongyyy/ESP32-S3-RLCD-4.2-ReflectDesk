@@ -48,6 +48,7 @@ idf_component_register(
         "ui/ui_reading.cpp"
         "book/book_store.cpp"
         "book/book_font.cpp"
+        "book/book_epub.cpp"
         "ui/ui_clock.cpp"
         "ui/ui_time_calendar.cpp"
         "ui/ui_clock_object_state.cpp"

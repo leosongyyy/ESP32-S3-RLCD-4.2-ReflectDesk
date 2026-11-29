@@ -2,7 +2,8 @@
 //
 // 目录约定（用户手动拷入，固件不建书库内容）：
 //   /sdcard/book/*.txt    正文，UTF-8 / UTF-16(BOM) / GB2312 自动识别
-//   /sdcard/book/*.epub   本轮只列进书库，打开时提示暂不支持
+//   /sdcard/book/*.epub   zip 容器，按 OPF spine 顺序抽出 XHTML 纯文字（不显示图片），
+//                         与 TXT 共用同一套排版分页/目录/书签/进度
 //   /sdcard/font/*.bin    预留，本轮只扫描并打日志，UI 仍用内置 zh_font_16
 //
 // 排版口径与 ui_reading.cpp 完全一致：正文统一用 zh_font_16 渲染，

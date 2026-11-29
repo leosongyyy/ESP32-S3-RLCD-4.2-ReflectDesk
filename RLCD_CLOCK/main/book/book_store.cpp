@@ -9,6 +9,7 @@
 #include "book_font.h"
 #include "gb2312_table.h"
 #include "book_sample.h"
+#include "book_epub.h"
 
 #include "engine_api.h"   // 门面：ROM 模块同时提供 SD 挂载
 
@@ -38,7 +39,8 @@ constexpr const char *kBookDir = "/sdcard/book";
 constexpr const char *kFontDir = "/sdcard/font";
 constexpr const char *kNvsNamespace = "reading";
 
-constexpr size_t kMaxFileBytes = 2 * 1024 * 1024;  // 单本上限，转码后约 3MB
+constexpr size_t kMaxFileBytes = 2 * 1024 * 1024;  // TXT 单本上限，转码后约 3MB
+constexpr size_t kMaxEpubText = 4 * 1024 * 1024;   // epub 纯文字上限（PSRAM 充足，装得下大部头）
 constexpr int kPageMaxLines = 9;
 constexpr int kPageMaxHeight = 168;
 constexpr int kLinePitch = 17;
@@ -101,6 +103,71 @@ int s_bookmark_count = 0;
 void set_diag(const char *text)
 {
     std::snprintf(s_diag, sizeof(s_diag), "%s", text);
+}
+
+// ---------- epub 设备端适配 ----------
+// ESP32-S3 ROM 导出的 raw deflate 解压，链接期由 esp32s3.rom.ld 解析到固定地址。
+// 只声明这一个符号，不引入整份 miniz.h（其宏会和工程冲突）。
+extern "C" size_t tinfl_decompress_mem_to_mem(void *pOut, size_t out_len,
+                                               const void *pIn, size_t in_len,
+                                               int flags);
+constexpr int kTinflNonWrapping = 4;  // 输出缓冲足够大，raw deflate（无 zlib 头）
+
+void *epub_alloc(size_t n)
+{
+    return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+void epub_free(void *p) { heap_caps_free(p); }
+size_t epub_inflate(void *out, size_t out_cap, const void *in, size_t in_len, void *)
+{
+    const size_t n = tinfl_decompress_mem_to_mem(out, out_cap, in, in_len, kTinflNonWrapping);
+    return n == static_cast<size_t>(-1) ? 0 : n;  // ROM 用 -1 表示失败
+}
+
+// epub 解压链路（ROM tinfl）实测要 ~11KB 栈，button_task(5120) 与自检任务都装不下。
+// 用一个临时的大栈任务跑提取，调用方阻塞等待；大栈只在开书瞬间存在，用完即释放，
+// 不给常驻任务 permanent 加栈、不挤占内部 RAM。
+constexpr uint32_t kEpubTaskStack = 20 * 1024;
+struct EpubTaskCtx {
+    const char *path;
+    const book_epub::Alloc *alloc;
+    char diag[96];
+    book_epub::ExtractResult res;
+    bool ok = false;
+    SemaphoreHandle_t done = nullptr;
+};
+
+void epub_extract_worker(void *arg)
+{
+    auto *c = static_cast<EpubTaskCtx *>(arg);
+    c->ok = book_epub::extract(c->path, *c->alloc, &c->res, c->diag, sizeof(c->diag));
+    xSemaphoreGive(c->done);
+    vTaskDelete(nullptr);
+}
+
+bool epub_extract_big_stack(const char *path, const book_epub::Alloc &alloc,
+                            book_epub::ExtractResult *out, char *diag, size_t diag_cap)
+{
+    EpubTaskCtx c;
+    c.path = path;
+    c.alloc = &alloc;
+    c.diag[0] = '\0';
+    c.done = xSemaphoreCreateBinary();
+    if (!c.done) {
+        std::snprintf(diag, diag_cap, "%s", "内存不足，无法开书");
+        return false;
+    }
+    if (xTaskCreate(epub_extract_worker, "epub_ext", kEpubTaskStack, &c, 3, nullptr) != pdPASS) {
+        vSemaphoreDelete(c.done);
+        std::snprintf(diag, diag_cap, "%s", "无法启动 epub 解析");
+        return false;
+    }
+    // 解压一本大书约 3 秒，给足 30 秒上限，避免异常时永久卡住按键任务。
+    xSemaphoreTake(c.done, pdMS_TO_TICKS(30000));
+    vSemaphoreDelete(c.done);
+    *out = c.res;
+    std::snprintf(diag, diag_cap, "%s", c.diag);
+    return c.ok;
 }
 
 class StoreLock {
@@ -1159,11 +1226,8 @@ bool book_store_open(int index)
     }
     book_font_load();
     const BookMeta &m = s_books[index];
-    if (m.type == BOOK_TYPE_EPUB) {
-        set_diag("EPUB 暂未支持，先看 TXT");
-        return false;
-    }
-    if (m.size == 0 || m.size > kMaxFileBytes) {
+    // epub 是 zip 容器，可能含图片远超 2MB；只对 TXT 套单文件上限。
+    if (m.type != BOOK_TYPE_EPUB && (m.size == 0 || m.size > kMaxFileBytes)) {
         set_diag(m.size == 0 ? "文件是空的" : "文件超过 2MB 上限");
         return false;
     }
@@ -1174,23 +1238,44 @@ bool book_store_open(int index)
         return false;
     }
     const int64_t t_open_us = esp_timer_get_time();
-    FILE *f = std::fopen(path, "rb");
-    if (!f) {
-        set_diag("打开文件失败");
-        return false;
-    }
+
     // 先释放上一本书占的 PSRAM，再分配新书，避免峰值叠加。
     free_open_state();
 
     const char *enc = "UTF-8";
-    s_text = load_text_stream(f, m.size, &s_text_len, &enc);
-    std::fclose(f);
-    if (!s_text) return false;
-    // 容量按最坏 1.5 倍预留，缩到实长把 PSRAM 让给行表。
-    // 缩小 realloc 通常原地完成，不产生拷贝。
-    if (auto *shrunk = static_cast<uint8_t *>(heap_caps_realloc(
-            s_text, s_text_len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT))) {
-        s_text = shrunk;
+    if (m.type == BOOK_TYPE_EPUB) {
+        // epub：解出纯文字（UTF-8），后续排版分页与 TXT 完全共用。
+        char diag[96] = {};
+        book_epub::Alloc ea;
+        ea.malloc_fn = epub_alloc;
+        ea.free_fn = epub_free;
+        ea.inflate = epub_inflate;
+        ea.inflate_ctx = nullptr;
+        ea.max_text = kMaxEpubText;
+        book_epub::ExtractResult er;
+        if (!epub_extract_big_stack(path, ea, &er, diag, sizeof(diag))) {
+            set_diag(diag[0] ? diag : "epub 打开失败");
+            return false;
+        }
+        // extract 用 PSRAM 分配，直接接管为 s_text（heap_caps_free 等价释放）。
+        s_text = reinterpret_cast<uint8_t *>(er.text);
+        s_text_len = er.len;
+        enc = "EPUB 纯文字";
+    } else {
+        FILE *f = std::fopen(path, "rb");
+        if (!f) {
+            set_diag("打开文件失败");
+            return false;
+        }
+        s_text = load_text_stream(f, m.size, &s_text_len, &enc);
+        std::fclose(f);
+        if (!s_text) return false;
+        // 容量按最坏 1.5 倍预留，缩到实长把 PSRAM 让给行表。
+        // 缩小 realloc 通常原地完成，不产生拷贝。
+        if (auto *shrunk = static_cast<uint8_t *>(heap_caps_realloc(
+                s_text, s_text_len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT))) {
+            s_text = shrunk;
+        }
     }
     const int64_t t_conv_us = esp_timer_get_time();
 
@@ -1504,6 +1589,64 @@ void book_store_startup_selfcheck(void)
                                  book_store_diagnostic());
                     }
                 }
+            }
+            // epub 干跑自检：直接提取纯文字，打印字数与前几行，验证解压链路。
+            // 不经过 book_store_open，因此不写「最近阅读」序号、不改书架顺序。
+            for (int i = 0; i < n; ++i) {
+                const BookMeta *m = book_store_meta(i);
+                if (!m || m->type != BOOK_TYPE_EPUB) continue;
+                char path[512];
+                if (!join_path(path, sizeof(path), kBookDir, m->file)) continue;
+                char ediag[96] = {};
+                book_epub::Alloc ea;
+                ea.malloc_fn = epub_alloc;
+                ea.free_fn = epub_free;
+                ea.inflate = epub_inflate;
+                ea.inflate_ctx = nullptr;
+                ea.max_text = kMaxEpubText;
+                book_epub::ExtractResult er;
+                const int64_t t0 = esp_timer_get_time();
+                bool ex_ok = epub_extract_big_stack(path, ea, &er, ediag, sizeof(ediag));
+                if (ex_ok && er.text) {
+                    const int64_t ms = (esp_timer_get_time() - t0) / 1000;
+                    ESP_LOGI(kTag, "selfcheck epub [%d] %s: %u bytes, %lld ms, diag=%s",
+                             i, m->file, static_cast<unsigned>(er.len),
+                             static_cast<long long>(ms), ediag);
+                    // 打印前 3 行（按 \n 截）
+                    const char *p = er.text;
+                    for (int ln = 0; ln < 3 && *p; ++ln) {
+                        const char *nl = std::strchr(p, '\n');
+                        const int len = nl ? static_cast<int>(nl - p) : static_cast<int>(std::strlen(p));
+                        ESP_LOGI(kTag, "  | %.*s", len, p);
+                        if (!nl) break;
+                        p = nl + 1;
+                    }
+                    ea.free_fn(er.text);
+                } else {
+                    ESP_LOGW(kTag, "selfcheck epub [%d] %s FAILED: %s", i, m->file, ediag);
+                }
+                // 真实开书验证（临时）：走完整 book_store_open → 排版分页，确认不崩。
+                {
+                    constexpr bool kEpubOpenSelfcheck = false;
+                    if constexpr (kEpubOpenSelfcheck) {
+                        const int64_t t1 = esp_timer_get_time();
+                        if (book_store_open(i)) {
+                            char line[128];
+                            ESP_LOGI(kTag, "selfcheck epub OPEN ok: %d pages, %lld ms",
+                                     book_store_page_count(),
+                                     static_cast<long long>((esp_timer_get_time() - t1) / 1000));
+                            const int lines = book_store_page_lines(0);
+                            for (int q = 0; q < lines && q < 3; ++q) {
+                                book_store_copy_line(0, q, line, sizeof(line), nullptr);
+                                ESP_LOGI(kTag, "  > %s", line);
+                            }
+                            book_store_close();
+                        } else {
+                            ESP_LOGW(kTag, "selfcheck epub OPEN failed: %s", book_store_diagnostic());
+                        }
+                    }
+                }
+                break;   // 只干跑第一本 epub，避免开机做太多解压
             }
             vTaskDelete(nullptr);
         },
