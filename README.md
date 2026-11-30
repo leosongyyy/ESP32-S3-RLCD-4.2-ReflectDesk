@@ -22,7 +22,7 @@
 
 **裁掉一批模块给 app 分区腾空间。** 移除小智 AI 语音助手的运行时代码（`main/xiaozhi/` 及其 UI、模拟器预览、测试）、`weather_city_mcp`、固件发布工作流 `build-release.yml` 和三个网页构建脚本。app 分区上限 6MB，加入模拟器和主菜单后已用到约 95%，不裁剪放不下。主菜单里 AI 助手卡片为占位，暂未接入功能。
 
-上游其它能力（配网页、上位机、Power Demo）保持原样。OTA 在线更新已从本分支移除，设置页不再有「检查更新」，版本统一为 v1.6。当前版本为 **v1.6**，更新记录见 [Releases](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-WeatherClock-Studio/releases)。
+上游其它能力（配网页、上位机、Power Demo）保持原样。OTA 在线更新已从本分支移除，设置页不再有「检查更新」，版本统一为 v1.8。当前版本为 **v1.8**，更新记录见 [Releases](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-WeatherClock-Studio/releases)。
 
 ## 快速入口
 
