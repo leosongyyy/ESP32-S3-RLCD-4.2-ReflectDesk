@@ -2,9 +2,9 @@
 
 ## 中文
 
-固件源码位于 `RLCD_CLOCK/`，网页版上位机位于 `host_web/`。请在对应目录提交修改；固件编译从 `RLCD_CLOCK/` 执行，网页改动无需迭代固件版本。旧 `_Web` 仓库仅保留历史。
+固件源码位于 `RLCD_CLOCK/`，文档与说明位于 `docs/`。请在对应目录提交修改；固件编译使用工作区的 `idfenv.sh` 封装脚本并输出到 `build-game/`。当前项目名为常亮桌面台 · ReflectDesk，上游网页上位机不随本分支提供。
 
-感谢你愿意为 ESP32-S3 RLCD 4.2 天气时钟贡献代码、文档或测试。本仓库是 `RLCD_CLOCK` 固件的公开源码镜像，提交内容应围绕设备固件本身，并以稳定性、可验证性和向后兼容为优先。
+感谢你愿意为常亮桌面台 · ReflectDesk 贡献代码、文档或测试。本项目是在上游 ESP32-S3 RLCD 4.2 天气时钟基础上扩展的多合一桌面终端，提交内容应围绕设备固件本身，并以稳定性、可验证性和向后兼容为优先。
 
 ### 开始之前
 
@@ -17,24 +17,25 @@
 ### 开发环境
 
 - 目标芯片：ESP32-S3。
-- 推荐 ESP-IDF：`v5.5.3`，与公开仓库 GitHub Actions 使用的版本一致。
-- 从仓库根目录执行固件构建：
+- 推荐 ESP-IDF：`v5.5.3`。
+- 固件编译使用工作区根目录的 `idfenv.sh` 封装脚本，它固定 Python 3.13 与 IDF `v5.5.3` 的独立环境，构建产物输出到工作区的 `build-game/`：
 
 ```bash
-source "$HOME/esp/esp-idf/export.sh"
-idf.py set-target esp32s3
-idf.py build
+cd <工作区根目录>
+./idfenv.sh bash -c 'cd esp32-gameboy/RLCD_CLOCK && idf.py -B <工作区根目录>/build-game build'
 ```
 
-请勿提交 `build/`、`.temp/`、固件二进制、生成的 OTA manifest、个人配置、密钥、编辑器缓存、串口采集文件或其它本地产物。
+不要手动 `source ~/esp/esp-idf/export.sh` 再拼 PATH，本机该目录的 IDF 版本与子模块状态可能与项目不匹配。烧录用 `./flash.sh flash --port <串口>`，脚本会自动探测串口并显式指定工程目录。
+
+请勿提交 `build/`、`.temp/`、`build-game/`、固件二进制、个人配置、密钥、编辑器缓存、串口采集文件或其它本地产物。
 
 ### 修改原则
 
 - 一个 Pull Request 只处理一个清晰主题，避免同时混入无关重构。
 - 不要夹带与目标功能无关的第三方依赖、生成代码、辅助脚本或跨模块修改。确需新增依赖时，请先在 Issue 中说明用途、来源、版本、许可证、固件体积影响和无法复用现有组件的原因；未经维护者确认，不要直接提交整套 vendored 依赖源码。
 - 优先复用现有模块和接口；只有职责确实过重或边界混乱时才拆分，不为拆分而拆分。
-- 不得无意改变现有 UI、交互、OTA 协议、NVS 数据、分区表、资源格式或用户使用方式。
-- 小智 AI 相关修改应尽量保持与上游 [`78/xiaozhi-esp32`](https://github.com/78/xiaozhi-esp32) 一致，避免无必要的拆分、合并和协议偏离。
+- 不得无意改变现有 UI、交互、NVS 数据、分区表、资源格式或用户使用方式。
+- 本分支不提供 OTA 在线升级，版本更新通过 GitHub Release 手动烧录；新增功能不应重新引入 OTA 链路。
 - 用户可见功能发生变化时，请同步更新 `docs/User_zh.md` 和 `docs/User.md`。
 - 公开项目介绍发生变化时，请同步更新中文 `README.md` 与英文 `README_EN.md`，并保持两份主页的功能、链接和许可说明一致。
 - 新增日志不得输出完整凭据、鉴权头或用户隐私数据。
@@ -54,9 +55,9 @@ idf.py build
 
 ## English
 
-Firmware lives in `RLCD_CLOCK/` and the browser client in `host_web/`. Submit changes to the relevant directory; build firmware from `RLCD_CLOCK/`. Web-only changes do not require a firmware version increment. The legacy `_Web` repository is retained for history.
+Firmware lives in `RLCD_CLOCK/` and documentation in `docs/`. Submit changes to the relevant directory; build firmware with the `idfenv.sh` wrapper in the workspace root, output to `build-game/`. The upstream web client is not shipped with this branch.
 
-Thank you for contributing code, documentation, or tests to the ESP32-S3 RLCD 4.2 Weather Clock. This repository is the public source mirror of the `RLCD_CLOCK` firmware. Contributions should focus on the device firmware and prioritize stability, verifiability, and backward compatibility.
+Thank you for contributing code, documentation, or tests to ReflectDesk, the always-on desktop terminal. This project extends the upstream ESP32-S3 RLCD 4.2 weather clock into an all-in-one desktop device. Contributions should focus on the device firmware and prioritize stability, verifiability, and backward compatibility.
 
 ### Before You Start
 
@@ -69,24 +70,25 @@ Thank you for contributing code, documentation, or tests to the ESP32-S3 RLCD 4.
 ### Development Environment
 
 - Target chip: ESP32-S3.
-- Recommended ESP-IDF version: `v5.5.3`, matching the public GitHub Actions build.
-- Build the firmware from the repository root:
+- Recommended ESP-IDF version: `v5.5.3`.
+- Build with the `idfenv.sh` wrapper in the workspace root. It pins Python 3.13 and an isolated IDF `v5.5.3` environment, and writes build output to `build-game/`:
 
 ```bash
-source "$HOME/esp/esp-idf/export.sh"
-idf.py set-target esp32s3
-idf.py build
+cd <workspace root>
+./idfenv.sh bash -c 'cd esp32-gameboy/RLCD_CLOCK && idf.py -B <workspace root>/build-game build'
 ```
 
-Do not commit `build/`, `.temp/`, firmware binaries, generated OTA manifests, personal configuration, secrets, editor caches, serial captures, or other local artifacts.
+Do not manually `source ~/esp/esp-idf/export.sh` and assemble PATH — that install may not match the project's IDF version and submodule state. Flash with `./flash.sh flash --port <port>`; the script auto-detects the port and passes the project directory explicitly.
+
+Do not commit `build/`, `.temp/`, `build-game/`, firmware binaries, personal configuration, secrets, editor caches, serial captures, or other local artifacts.
 
 ### Change Guidelines
 
 - Keep each pull request focused on one clear topic.
 - Do not bundle unrelated third-party dependencies, generated code, helper scripts, or cross-module changes. If a new dependency is genuinely required, first document its purpose, source, version, license, firmware-size impact, and why existing components cannot be reused. Do not vendor an entire dependency tree without maintainer approval.
 - Reuse existing modules and interfaces. Split code only when responsibilities are genuinely overloaded or unclear.
-- Do not unintentionally change the current UI, interaction model, OTA protocol, NVS data, partition table, resource format, or user workflow.
-- Xiaozhi AI changes should remain close to upstream [`78/xiaozhi-esp32`](https://github.com/78/xiaozhi-esp32) and avoid unnecessary splitting, merging, or protocol divergence.
+- Do not unintentionally change the current UI, interaction model, NVS data, partition table, resource format, or user workflow.
+- This branch offers no OTA updating; updates are flashed manually from a GitHub Release. New features should not reintroduce an OTA path.
 - Update both `docs/User_zh.md` and `docs/User.md` when user-visible behavior changes.
 - Update both the Chinese `README.md` and English `README_EN.md` when the public project overview changes, keeping features, links, and licensing information aligned.
 - New logs must never expose complete credentials, authorization headers, or private user data.

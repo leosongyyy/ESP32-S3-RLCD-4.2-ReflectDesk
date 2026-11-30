@@ -8,7 +8,7 @@
 
 安全问题包括但不限于：
 
-- 配网页、网络请求、OTA 清单或固件下载中的认证与完整性问题。
+- 配网页、网络请求、固件烧录或 Release 下载中的认证与完整性问题。
 - Wi-Fi、天气服务、上位机或自定义服务配置的凭据泄露。
 - NVS 中敏感配置被未授权读取、覆盖或清除。
 - 可由远程输入触发的崩溃、内存破坏、任意代码执行或持久拒绝服务。
@@ -36,7 +36,7 @@
 
 维护者会尽力确认报告、评估影响并协调修复时间。响应速度取决于问题复杂度和硬件复现条件，因此不承诺固定 SLA。报告被确认后，维护者会在适当范围内告知处理状态，并在修复发布后决定是否公开安全说明。
 
-对于来自 ESP-IDF、LVGL、`xiaozhi-esp32`、QWeather 或其它第三方依赖的问题，维护者可能要求同时向相应上游项目报告。请遵循上游项目的安全政策，不要把尚未修复的第三方漏洞提前公开。
+对于来自 ESP-IDF、LVGL、QWeather、Open-Meteo、Peanut-GB 或其它第三方依赖的问题，维护者可能要求同时向相应上游项目报告。请遵循上游项目的安全政策，不要把尚未修复的第三方漏洞提前公开。
 
 ## English
 
@@ -46,7 +46,7 @@ Security fixes primarily target the `main` branch and the latest stable release.
 
 Security issues include, but are not limited to:
 
-- Authentication or integrity problems in the provisioning portal, network requests, OTA manifests, or firmware downloads.
+- Authentication or integrity problems in the provisioning portal, network requests, firmware flashing, or Release downloads.
 - Credential exposure involving Wi-Fi, weather services, host applications, or custom service configuration.
 - Unauthorized reading, replacement, or deletion of sensitive NVS configuration.
 - Remotely triggered crashes, memory corruption, arbitrary code execution, or persistent denial of service.
@@ -74,4 +74,4 @@ Never expose Wi-Fi passwords, QWeather API keys, private API Host configuration,
 
 Maintainers will make a reasonable effort to acknowledge the report, assess the impact, and coordinate a fix. Response time depends on complexity and hardware reproduction requirements, so no fixed SLA is promised. Once confirmed, maintainers will share status when practical and decide whether to publish a security advisory after the fix is released.
 
-For vulnerabilities originating in ESP-IDF, LVGL, `xiaozhi-esp32`, QWeather, or another third-party dependency, maintainers may ask you to report the issue to the relevant upstream project as well. Follow the upstream security policy and avoid disclosing an unpatched third-party vulnerability prematurely.
+For vulnerabilities originating in ESP-IDF, LVGL, QWeather, Open-Meteo, Peanut-GB, or another third-party dependency, maintainers may ask you to report the issue to the relevant upstream project as well. Follow the upstream security policy and avoid disclosing an unpatched third-party vulnerability prematurely.

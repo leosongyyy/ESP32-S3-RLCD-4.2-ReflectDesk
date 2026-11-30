@@ -53,7 +53,7 @@ The UI is built mainly with **LVGL**; large clock digits, images, and curves use
 ### Related Projects
 
 - [Official Waveshare product page](https://www.waveshare.com/product/esp32-s3-rlcd-4.2.htm) · [Official documentation](https://docs.waveshare.com/ESP32-S3-RLCD-4.2): board specs and hardware resources
-- [Web client](https://wickenzh.github.io/ESP32-S3-RLCD-4.2/): configure resources, convert images, verify flashing, and read serial logs ([source](host_web/README.md))
+- [Upstream web client](https://wickenzh.github.io/ESP32-S3-RLCD-4.2/): the upstream project's tool for configuring resources, converting images, verifying flashing, and reading serial logs (this branch does not include its source; the firmware uses its own setup portal and file service)
 - [ESP32-S3-RLCD-4.2_UP](https://github.com/wickenzh/ESP32-S3-RLCD-4.2_UP): upstream OTA firmware image repository
 
 ## Main Menu and Controls

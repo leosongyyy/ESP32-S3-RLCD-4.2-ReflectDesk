@@ -1,6 +1,6 @@
-# WeatherClock 固件独立工程 / Standalone Firmware
+# ReflectDesk 固件工程 / Firmware
 
-本目录可单独下载并编译，无需 `host_web/`、仓库根目录脚本或其他示例工程。
+本目录是常亮桌面台 · ReflectDesk 的固件工程，可独立编译。
 固件源码、板级组件、中文字体、内置图片/音频、分区表及依赖锁均保存在本目录。
 
 安装并激活 ESP-IDF **v5.5.3**，进入本目录执行：

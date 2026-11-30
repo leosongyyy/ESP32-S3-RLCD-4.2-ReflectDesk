@@ -53,7 +53,7 @@ ReflectDesk 源自 [`wickenzh/ESP32-S3-RLCD-4.2`](https://github.com/wickenzh/ES
 ### 相关项目
 
 - [微雪官方产品页](https://www.waveshare.com/product/esp32-s3-rlcd-4.2.htm) · [官方文档](https://docs.waveshare.com/ESP32-S3-RLCD-4.2)：开发板规格与硬件资料
-- [在线上位机](https://wickenzh.github.io/ESP32-S3-RLCD-4.2/)：配置资源、转换图片、校验烧录、查看串口日志（[源码](host_web/README.md)）
+- [上游在线上位机](https://wickenzh.github.io/ESP32-S3-RLCD-4.2/)：上游项目的配置资源、转换图片、校验烧录与串口日志工具（本分支不含其源码，固件使用自带的配网页与文件服务）
 - [ESP32-S3-RLCD-4.2_UP](https://github.com/wickenzh/ESP32-S3-RLCD-4.2_UP)：上游 OTA 固件镜像仓库
 
 ## 主菜单与操作
