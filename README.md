@@ -6,7 +6,7 @@
 
 ReflectDesk 跑在 **ESP32-S3** 和 **4.2 英寸反射式液晶屏（RLCD）**上，是一台长期摆在桌面的多合一终端。它把天气时钟、番茄钟、Game Boy 模拟器、电子书阅读器、音乐播放器和新闻看板塞进同一块 400×300 的单色屏，靠反射屏借环境光显像、断电仍保像的特性做到 Always-on，同时把 Wi-Fi、蓝牙、音频这些高功耗资源严格限制在"真正用到的那几秒"。
 
-开机是卡片式主菜单，两排四列，实体键和蓝牙手柄都能操作。本分支不含 OTA 在线升级，版本更新请烧录 [Release](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-WeatherClock-Studio/releases) 里的固件。
+开机是卡片式主菜单，两排四列，实体键和蓝牙手柄都能操作。本分支不含 OTA 在线升级，版本更新请烧录 [Release](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-ReflectDesk/releases) 里的固件。
 
 ![主菜单界面](RLCD_CLOCK/tests/mainmenu_preview.png)
 
@@ -24,7 +24,7 @@ ReflectDesk 源自 [`wickenzh/ESP32-S3-RLCD-4.2`](https://github.com/wickenzh/ES
 - **新增浏览器文件服务**，可以直接在局域网里管理 TF 卡。
 - **砍掉用不上的模块**（小智 AI 运行时、`weather_city_mcp`、发布工作流和网页构建脚本），给 app 分区腾地方。
 
-当前版本 **v1.8**。支持的功能见下表，变更记录见 [Releases](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-WeatherClock-Studio/releases)。
+当前版本 **v1.8**。支持的功能见下表，变更记录见 [Releases](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-ReflectDesk/releases)。
 
 ## 功能一览
 

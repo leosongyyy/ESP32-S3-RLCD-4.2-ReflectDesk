@@ -4,7 +4,7 @@
 
 ReflectDesk 跑在 ESP32-S3 与 4.2 英寸反射式液晶屏（RLCD）上，是一台长期摆在桌面的多合一终端。屏幕靠反射环境光显像，断电后画面仍保留，适合一直亮着。当前固件版本 **v1.8**，把天气时钟、番茄钟、游戏、阅读、音乐和新闻装进同一块 400×300 单色屏。
 
-本分支不含 OTA 在线升级，版本更新请烧录 [Release](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-WeatherClock-Studio/releases) 里的固件。
+本分支不含 OTA 在线升级，版本更新请烧录 [Release](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-ReflectDesk/releases) 里的固件。
 
 ## 先完成配网
 
@@ -132,7 +132,7 @@ BOOT 单击要等双击窗口（300ms）过去才生效，双击第二下按下�
 
 ## 升级与常见问题
 
-版本更新不走 OTA。从 [Release](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-WeatherClock-Studio/releases) 下载固件，按各自偏移烧录四个文件（bootloader、分区表、ota_data_initial、app）；已有设备升级只需烧 `0x20000` 的 app。App bin 不要刷到 `0x0`。具体步骤见[用户详细说明](User_Detailed_zh.md)。
+版本更新不走 OTA。从 [Release](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-ReflectDesk/releases) 下载固件，按各自偏移烧录四个文件（bootloader、分区表、ota_data_initial、app）；已有设备升级只需烧 `0x20000` 的 app。App bin 不要刷到 `0x0`。具体步骤见[用户详细说明](User_Detailed_zh.md)。
 
 - 天气不更新：先检查 Key、Host、网络及服务权限；旧缓存不代表同步成功。
 - Wi-Fi 图标表示射频开启，不保证已联网。电量与充电图标是估算，插着 USB 不一定一直充电。
