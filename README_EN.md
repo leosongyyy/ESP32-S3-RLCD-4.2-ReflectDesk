@@ -1,161 +1,326 @@
-# ESP32-S3 RLCD 4.2 Weather Clock
+# ReflectDesk · Always-on Desktop Terminal
 
-Weather is now selectable: QWeather remains the default, while the optional Open-Meteo switch needs no QWeather Key/Host. It displays US AQI, does not provide weather alerts, and does not silently mix providers. The public API is for non-commercial use. Data: [Open-Meteo](https://open-meteo.com/), [CAMS](https://atmosphere.copernicus.eu/); city lookup: [GeoNames](https://www.geonames.org/).
+> An always-on reflective screen holding weather, time, games, reading, music, and news.
 
-> **Language:** English (current) · [Chinese](README.md) · [Traditional Chinese](README_zh_TW.md) · [Japanese](README_JA.md)
+**English (current)** · [简体中文](README.md)
 
-This is a low-power weather clock firmware project built around the **ESP32-S3** and a **4.2-inch RLCD display**. It combines an always-readable clock, local temperature and humidity sensing, online weather data, a calendar, picture display, audio reminders, Xiaozhi AI, and OTA updates in one desktop device.
+ReflectDesk runs on the **ESP32-S3** and a **4.2-inch reflective LCD (RLCD)**. It is an all-in-one terminal made to sit on a desk for the long haul, packing a weather clock, Pomodoro timer, Game Boy emulator, e-book reader, music player, and news board onto one 400×300 monochrome screen. The reflective screen forms its image from ambient light and needs no backlight, so it stays readable for long periods, while Wi-Fi, Bluetooth, and audio are kept strictly to the few seconds they are actually used. Unlike e-paper, it does not hold its image when power is removed; the picture is maintained by continuous low-power refreshing and disappears as soon as power is cut.
 
-## Quick Links
+On boot you get a card-style main menu, two rows by four columns, operable with both the physical buttons and a Bluetooth gamepad. This branch does not include OTA online updating; to update, flash the firmware from a [Release](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-ReflectDesk/releases).
 
-**LVGL is the project's primary UI framework.** It manages page layouts, text, menus, and status widgets, while large clock digits, images, and charts use LVGL Canvas and custom drawing. The RLCD driver handles monochrome output and prioritizes partial refreshes to balance readability and power consumption.
+![Main menu](RLCD_CLOCK/tests/mainmenu_preview.png)
 
-- [Quick Guide](docs/User.md) · [Detailed User Guide](docs/User_Detailed.md)
-- [Contributing Guide](CONTRIBUTING.md)
-- [Security Policy](SECURITY.md)
-- [Third-Party Notices](THIRD_PARTY_NOTICES.md)
-- [Project License](LICENSE)
-- [Minimum-power Power Demo](docs/Power%20Demo/README.md)
-- [Device Simulation Preview](https://wickenzh.github.io/ESP32-S3-RLCD-4.2/#screens)
+*This image is rendered offline by `RLCD_CLOCK/tests/mainmenu_preview.py` with the same dot matrix and fonts as the firmware, so it matches the actual display.*
 
-## Related Projects
+## Relationship to Upstream
 
-- [Official Waveshare ESP32-S3-RLCD-4.2 product page](https://www.waveshare.com/product/esp32-s3-rlcd-4.2.htm): official board overview, specifications, and purchasing information.
-- [Official Waveshare ESP32-S3-RLCD-4.2 documentation](https://docs.waveshare.com/ESP32-S3-RLCD-4.2): interfaces, schematic, examples, and hardware resources.
-- [ESP32-S3-RLCD-4.2_UP](https://github.com/wickenzh/ESP32-S3-RLCD-4.2_UP): OTA firmware mirror with available firmware and version information.
-- [Open the web client](https://wickenzh.github.io/ESP32-S3-RLCD-4.2/): convert images/GIFs, configure resources, verify and flash firmware, and read serial logs. [Source and guide](host_web/README.md).
+ReflectDesk derives from [`wickenzh/ESP32-S3-RLCD-4.2`](https://github.com/wickenzh/ESP32-S3-RLCD-4.2). The original author is **wickenzh**, who owns the copyright and license, and all upstream attribution, licensing, and links are kept intact. The non-commercial restrictions on original work are described in [`LICENSE`](LICENSE).
 
-## Source Layout
+On top of that, this branch turns "one screen" into "one desktop terminal":
 
-- `RLCD_CLOCK/`: ESP-IDF firmware, components, fonts, simulator and tests. Run `idf.py build` from this directory.
-- `host_web/`: browser client. Pages publishes only website files and the latest 10 verified firmware releases.
-- `firmware/`: OTA manifests; `docs/`: user guides and Power Demo; `previews/`: SDL previews.
-- `.github/`: firmware builds and website deployment. Web updates deploy independently without creating firmware versions.
+- **New home page** as a card-style main menu, with 8 cards tying the features together.
+- **Rebuilt weather clock**, with large seven-segment digits refreshed per second, weather from Open-Meteo, and a full CJK font on the TF card so it is no longer limited by a firmware font subset.
+- **Five new work pages**: Pomodoro, Game Boy emulator, reading, music, and news, all fully usable rather than placeholders.
+- **New browser file service** for managing the TF card over the local network.
+- **Dropped unused modules** (the Xiaozhi AI runtime, `weather_city_mcp`, the publishing workflow, and web build scripts) to free up the app partition.
 
-## Project Scope
+The current version is **v1.8**. See the table below for supported features and [Releases](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-ReflectDesk/releases) for the changelog.
 
-The project targets a desktop weather clock intended to remain powered and readable for long periods. The design does not keep every subsystem active continuously. Wi-Fi, audio, high-frequency UI updates, and other expensive resources run only when the current feature needs them.
+## Feature Overview
 
-Core goals:
+| Module | In one line | Status |
+|---|---|---|
+| Weather clock | Large seven-segment time + calendar + online weather, always-on fallback page | Available |
+| Pomodoro | Classic 25/5/15 rhythm, daily stats survive power loss | Available |
+| Games | Game Boy emulator, Bluetooth gamepad, battery-backed saves | Available |
+| Reading | TXT / EPUB plain text, table of contents, bookmarks, full screen | Available |
+| Music | Play / pause / skip, per-line highlighted lyrics | Available |
+| News | Four categories of daily hot lists, scrolling titles + intro popups | Available |
+| File service | Manage the TF card in a browser, upload / download / rename / delete | Available |
+| Settings | Page toggles, ordering, provisioning, sound, system | Available |
+| AI assistant | — | Placeholder, not wired up |
 
-- **Always-readable display:** the RLCD reflects ambient light with no backlight and stays readable through low-power partial refreshes; unlike e-paper, it does not hold the image when power is removed.
-- **Demand-driven power use:** page-specific updates stop when a page is hidden, and normal network sessions shut Wi-Fi down when finished.
-- **Offline operation:** the RTC maintains time, and the device can enter offline mode without network configuration.
-- **Stability first:** OTA, audio, display, and network tasks use explicit state and resource guards.
-- **Maintainable structure:** pages, weather, configuration, audio, sensors, OTA, and Xiaozhi AI are maintained by responsibility.
+The UI is built mainly with **LVGL**; large clock digits, images, and curves use custom LVGL Canvas drawing, and the underlying RLCD driver handles monochrome output with partial refresh prioritized.
 
-## Eight Work Pages
+## Quick Start
 
-The default order is shown below. Pages can be disabled or reordered in Settings, while the firmware always keeps at least one work page enabled.
+- [Quick user guide](docs/User_zh.md) · [Detailed user guide](docs/User_Detailed_zh.md) (flashing, provisioning, page settings, troubleshooting)
+- [Contributing guide](CONTRIBUTING.md) · [Security policy](SECURITY.md)
+- [Third-party notices](THIRD_PARTY_NOTICES.md) · [Project license](LICENSE)
+- [Minimum-power Power Demo](docs/Power%20Demo/README.md) · [Device simulation preview](https://wickenzh.github.io/ESP32-S3-RLCD-4.2/#screens)
 
-1. **Weather Clock:** time, date, current weather, alerts, local temperature and humidity, battery, and status icons.
-2. **Picture Clock:** local images, a large minute clock, and a daily saying; custom galleries support selectable rotation intervals.
-3. **Weather Board:** city weather, air quality, humidity, wind, sunrise and sunset, alerts, and multi-day forecasts.
-4. **Temperature/Humidity Clock:** high-contrast hours, minutes and seconds, local sensor data, trends, date, and lunar date.
-5. **Calendar:** current-month calendar, lunar dates, festivals, and today highlighting; six-row months keep the current date visible.
-6. **Temperature/Humidity History:** local temperature and humidity history with trend information.
-7. **Xiaozhi AI:** local wake word, voice conversations, captions, spoken replies, one-shot alarms, Pomodoro timers, and weather-city configuration.
-8. **Aggregate Clock:** second-level time, current weather and daily high/low, Gregorian day number and lunar month/day, plus local temperature/humidity in stippled gray panels with bold digits.
+### Related Projects
 
-Aggregate Clock is appended to the default order and can be disabled or reordered. It shares hourly weather data and existing sensor sampling (every minute by day, every two minutes at night). Only changing time digits redraw. Upgrading preserves page settings without a factory reset. Offline mode disables this network-dependent page.
+- [Official Waveshare product page](https://www.waveshare.com/product/esp32-s3-rlcd-4.2.htm) · [Official documentation](https://docs.waveshare.com/ESP32-S3-RLCD-4.2): board specs and hardware resources
+- [Web client](https://wickenzh.github.io/ESP32-S3-RLCD-4.2/): configure resources, convert images, verify flashing, and read serial logs ([source](host_web/README.md))
+- [ESP32-S3-RLCD-4.2_UP](https://github.com/wickenzh/ESP32-S3-RLCD-4.2_UP): upstream OTA firmware image repository
 
-Every page follows a partial-refresh-first policy. Second-level pages update only changing digits, minute-level pages redraw only when time, data, or visible state changes, and hidden pages do not continue unnecessary rendering.
+## Main Menu and Controls
 
-## Provisioning and Networking
+The main menu is a 400×300 monochrome canvas with 8 cards in two rows by four columns; the selected card gets a bold double-line inner frame. The top status bar holds date and time, temperature and humidity, Wi-Fi, Bluetooth, and battery on one line; under the weather clock card it shows the weekday, with a solar term appended when applicable, for example "Wed · Spring Equinox", updated across days with partial refresh only. The games and settings pages can only be entered from the main menu, and left/right page switching elsewhere skips the games page so you cannot accidentally enter it.
 
-Initial configuration is completed through the device setup portal:
+### Physical Buttons
 
-- A primary Wi-Fi network and an optional backup network are supported. After repeated primary-network failures, the device can try the backup and promote it according to the existing failover policy.
-- Online weather requires both a QWeather API Key and the account-specific API Host shown in the QWeather Console.
-- Weather location can use public-IP geolocation or a manually selected city configured through the setup portal, desktop client, or Xiaozhi AI.
-- Without Wi-Fi, the user can enter a local date and time and start the device in offline mode.
+| Context | Action | Effect |
+|---|---|---|
+| Main menu | BOOT single / double click | Move right one card / enter gamepad pairing page |
+| Main menu | KEY single click / long press | Move left one card / enter the selected module |
+| Any page | BOOT + KEY together | Return to main menu |
 
-Network activity is demand-driven:
+> A single click settles only after the double-click window passes; a long press is used to enter a module. All three share the same two buttons and are told apart by duration.
 
-- Weather Clock, Weather Board, and Aggregate Clock share cached weather with hourly and missing-data updates; startup prefetch for enabled pages is staggered.
-- Picture Clock requests the daily saying only when needed.
-- NTP runs during startup, manual synchronization, and scheduled time-maintenance points.
-- OTA, Network Diagnostics, and manual synchronization run only after explicit user actions.
-- Xiaozhi AI activates its voice and network session only on its page, then releases session resources when the page is left.
-- Offline mode, low battery, provisioning, and OTA states block unsuitable background network work.
+### Bluetooth Gamepad (Global)
 
-Weather and daily-saying data are cached. A temporary network failure does not erase existing content, and bounded retries with backoff prevent repeated Wi-Fi power cycling.
+Outside the game running page, the gamepad works on every page:
 
-## Reminders and Interaction
+| Button | Effect |
+|---|---|
+| LB + RB together | Return to main menu (highest priority, on all non-game-running pages) |
+| D-pad up/down, left/right short press | Move selection or focus |
+| Left/right long press | Switch work page (right = next, left = previous) |
+| A / B | Confirm / back |
 
-- Two physical buttons handle page switching, menu movement, confirmation, return, and stopping alert audio.
-- Hourly reminders, all-day reminders, and multiple volume levels are supported.
-- Xiaozhi AI can configure one one-shot alarm and can start, replace, query, or cancel a Pomodoro timer.
-- Alarm and Pomodoro state remain independent, with conflict protection for identical trigger times.
-- The Xiaozhi energy-saving option returns to the first page after an idle period; an active Pomodoro timer suspends that automatic return.
+The gamepad service stays resident on all pages and does not disconnect when switching pages; it powers off after 5 minutes idle to save energy, and double-clicking BOOT on the main menu brings Bluetooth back up for easy reconnection. The device runs NimBLE Central with a built-in HID 1.11 report descriptor parser; Hat directions are self-calibrated at runtime to work around inconsistent vendor descriptors, and the pairing page requires pressing the same key three times in a row to avoid cross-key confusion.
+
+## Weather Clock
+
+The always-on fallback page has two sub-pages, "Time and Calendar" and "Weather Forecast". A physical BOOT short press switches between the two sub-pages, a KEY short press returns to the main menu, and neither switches to another work page; gamepad B or LB+RB returns as well.
+
+- **Time and Calendar**: DSEG7 large seven-segment time, month and date card, weekday and lunar date, analog dial, and the current month's calendar. The second hand and large seconds digits are refreshed per second.
+- **Weather Forecast**: current conditions and "feels like", high and low, wind and UV, 24-hour hourly and 5-day forecasts, from an online cache; placeholders are shown when offline.
+
+| Time and Calendar | Weather Forecast |
+|:---:|:---:|
+| ![Time and calendar](RLCD_CLOCK/tests/time_calendar_render_2x.png) | ![Weather forecast](RLCD_CLOCK/tests/time_calendar_weather_render_2x.png) |
+
+Both pages follow "partial refresh whenever possible", and hidden pages are no longer drawn. The weather source can be QWeather or Open-Meteo and the two are never auto-mixed; without a QWeather key it falls back to Open-Meteo, which shows US AQI. The city can be set manually and defaults to Chengdu, Sichuan. Data comes from [Open-Meteo](https://open-meteo.com/) / [CAMS](https://atmosphere.copernicus.eu/), city lookup uses [GeoNames](https://www.geonames.org/), and the public services are for non-commercial use only.
+
+## Pomodoro
+
+The classic 25 / 5 / 15 minute rhythm; the countdown is refreshed per second and the screen updates only when the digits change.
+
+| Phase | Duration | Flow |
+|---|---|---|
+| Focus FOCUS | 25 minutes | 4 consecutive rounds per cycle |
+| Short break SHORT BREAK | 5 minutes | After each completed focus round |
+| Long break LONG BREAK | 15 minutes | After the 4th focus round, then back to focus |
+
+When time is up it automatically enters the next phase and starts counting; SESSION records which round it is. Today's pomodoros, accumulated focus time, and interruption count are written to NVS and survive power loss, with the daily count reset across days. Double-click reset returns to focus round 1 at 25:00 and goes idle, but does not clear the statistics. The Pomodoro card on the main menu shows the current mode duration and the number of completed blocks today.
+
+| Context | Action | Effect |
+|---|---|---|
+| Pomodoro | Gamepad A / BOOT single click | Start / pause |
+| Pomodoro | Gamepad A double click / KEY double click | Reset |
+| Pomodoro | Gamepad D-pad / BOOT double click | Switch MODE |
+| Pomodoro | Gamepad B / KEY single click / LB+RB | Return to main menu |
+
+![Pomodoro screen](RLCD_CLOCK/tests/pomodoro_preview.png)
+
+## Games
+
+The Game Boy emulator uses the Peanut-GB core with minigb_apu for sound, reads ROMs from the TF card, and supports a Bluetooth gamepad, battery-backed saves, and 4-level grayscale.
+
+![Game page body-sidebar layout](RLCD_CLOCK/tests/chrome_preview.png)
+
+### Adding ROMs
+
+Put ROMs in `rom/gb` at the root of the TF card (`/sdcard/rom/gb` on the device; the directory is created automatically on first entering the games page). The card must be FAT32, with at most 64 ROMs, each up to 4MB; filenames support Chinese (UTF-8). If you would rather not remove the card, the setup portal lets you upload from a browser on the same network, via `/roms/list`, `/roms/upload?name=xxx.gb`, and `/roms/delete?name=xxx.gb`, with a 1300 KiB per-upload limit. With no card inserted it prompts you to insert a TF card.
+
+### Controls
+
+| Context | Action | Effect |
+|---|---|---|
+| ROM list | BOOT short press / gamepad up-down | Move focus among 4 ROM rows and the volume bar |
+| ROM list | KEY short press / gamepad A, B | Start game / adjust volume |
+| ROM list | Gamepad left-right | Volume down / up one step |
+| In game | Gamepad buttons | A/B/D-pad/START/SELECT map directly |
+| In game | Both buttons held 600ms / 1.5s | Pause / exit |
+| In game | LB + RB | Return to main menu |
+| Main menu | BOOT double click | Enter gamepad pairing page |
+
+The 160×144 picture is scaled 2× to 320×288 and centered, with 40px on each side drawn as a Game Boy body sidebar showing battery, time, date, gamepad state, and volume.
+
+### 4-level Grayscale
+
+The original handheld had 4 gray levels, but the panel is pure black and white, so **spatial dithering** trades area for gray. The reflective screen refreshes slowly, so temporal dithering is out (alternating patterns frame to frame become a slow, harsh flicker and amplify ghosting); the pattern stays fixed every frame. The default is **4×4 Bayer ordered dithering**: at the native 160×144 resolution a 4×4 threshold matrix decides each pixel black or white, then nearest-neighbor scales 2×, giving fine texture and even transitions. A 2×2 spatial PWM mode is also available (better pixel-art fidelity). Gray density uses `{16,12,4,0}` from the real DMG palette's relative luminance rather than an even split, preserving highlight detail. Neither mode adds framebuffer or SPI cost.
+
+![4-level grayscale dithering comparison](RLCD_CLOCK/tests/dither_preview.png)
+
+*Left is 2×2 spatial PWM, right is 4×4 Bayer ordered dithering; Bayer is the current default.*
+
+### Saves and Volume
+
+- **Saves**: cartridge RAM is written to `<rom name>.sav`, marked dirty only when a value actually changes, written on pause and exit, and read back at startup. Cutting power without pausing loses progress since the last write, which is inherent to battery-backed saves.
+- **Volume**: a volume bar at the bottom of the list page, mute + 5 steps (20/40/60/80/100), defaulting to 80% and stored in NVS. Volume can only be changed outside the game and takes effect the next time the game starts.
+
+## Reading
+
+The library and text share one 400×300 canvas, written directly pixel by pixel with precise partial refresh. TXT is auto-detected as UTF-8 / UTF-16 (BOM) / GB2312-GBK; EPUB is unpacked and XHTML body text extracted in OPF spine order, stripping tags, scripts, styles, and images to keep only text (this screen is text-only), with entities decoded, and simplified epubs without an OPF falling back to package order. A single plain-text book is capped at 4MB; unpacking a two- or three-million-character novel takes about 3 to 4 seconds.
+
+![Reading page](RLCD_CLOCK/tests/reading_preview_12px.png)
+
+- **Library**: 6 books per screen (2 columns by 3 rows), sorted by most recently read.
+- **Text**: about 26 full-width characters per line, a top bar showing `PAGE current / total`, a right column with bookmark, table of contents, and progress buttons plus a vertical progress bar, and a bottom bar with this session's and total reading time and pages remaining.
+- **Table of contents**: scans chapter headings on open (Chapter X/Section/Volume, Volume One, Prologue, Chapter N, etc.), up to 600 entries.
+- **Bookmarks**: up to 8 per book, stored in NVS in ascending page order.
+- **Full screen**: press A twice within 350ms in the text, or hold BOOT 800ms (with no overlay open) to toggle. In full screen the text is repaginated at 376px wide and 21 lines, nearly doubling the characters per screen, and a byte anchor resumes the exact position on exit.
+
+![Table of contents overlay](RLCD_CLOCK/tests/reading_panel_preview.png)
+
+The table of contents and bookmarks share one overlay; left/right switches tabs, up/down selects entries, A jumps, and B closes. It is fully usable without a gamepad: in the overlay, a long press on BOOT adds or removes a bookmark. A BOOT single click settles only after the 350ms double-click window passes, so paging is slightly slower than with a gamepad.
+
+Books and fonts live on the TF card; the firmware does not bundle library content:
+
+```
+/sdcard/book/*.txt                  body text, encoding auto-detected
+/sdcard/book/*.epub                 zip container, plain text extracted in OPF spine order
+/sdcard/font/fusion_pixel_12.bin    12px Chinese dot-matrix font
+```
+
+When `book/` is empty the firmware writes a built-in classical Chinese sample. Reading progress and total time are stored in NVS keyed by a filename hash, with progress stored as both page number and the byte offset of the page's first line, so switching fonts or full screen still returns you to the same place. A full CJK font is about 640KB and does not fit in the app partition, so it is loaded from the card at runtime; if the file is missing it falls back to the built-in 16px font. See `RLCD_CLOCK/tools/gen_sd_font.py` for how to generate it.
+
+## Music
+
+Entered from the main menu, it plays audio from `/music` on the TF card. Leaving the page does not stop playback; the song keeps playing in the background and the main menu music card shows NOW PLAYING; the player releases audio resources on its own after pausing for more than 5 minutes or when the playlist ends.
+
+![Music playback and lyrics](RLCD_CLOCK/tests/music_preview_lrc.png)
+
+Lyrics come from a same-named `.lrc` file and show **current line + next line**; the current line is highlighted in reverse video (white on black) and advances with playback, with no flicker thanks to partial refresh on the reflective screen. With no lyrics file the lyric area is left blank.
+
+| Context | Action | Effect |
+|---|---|---|
+| Music | BOOT single / double click | Play-pause / next track |
+| Music | KEY single click / gamepad B short press | Return to main menu (playback continues) |
+| Music | Gamepad A | Play / pause |
+| Music | Gamepad left-right / up-down | Previous-next track / volume |
+| Music | Gamepad START / SELECT | Repeat mode / shuffle |
+| Music | Gamepad B long press 800ms | Stop playback and release audio resources |
+
+A BOOT single click takes effect only after the 300ms double-click window passes; the second press of a double click skips the track immediately without first triggering play-pause.
+
+## News
+
+Entered from the main menu, data comes from rebang.today with four categories, general / tech / news / finance, each taking today's top 10. First entry loads the TF card cache and auto-syncs once when online; offline it reads the cache back.
+
+![News page](RLCD_CLOCK/tests/news_preview.png)
+
+On the left is the news list (selected row in reverse video, overly long titles shown in full with a scrolling partial-refresh marquee), and on the right is a TOP 10 popularity board. Tap a title to pop up its intro and tap again to close. The first three of TOP 10 show no progress bar. The shopping category is temporarily folded away; its parsing code is kept in the source and can be re-enabled later.
+
+| Context | Action | Effect |
+|---|---|---|
+| News | Gamepad ◀ / ▶ | Switch category tabs |
+| News | Gamepad ▲ / ▼ | Browse up and down |
+| News | Gamepad A / BOOT single click | Open intro popup / close |
+| News | Gamepad START / BOOT double click | Refresh data |
+| News | KEY single / double click | Next item / next category |
+| News | KEY long press | Return to main menu |
+
+The cache is written to `/sdcard/news/` on the TF card, with the sync time on the first line. A manual refresh brings Wi-Fi up, and it shuts down automatically after sync according to the idle policy.
+
+## File Service
+
+Once the file service is started from the settings page, a browser on the same local network can manage the TF card directly: upload (with progress and speed), download, rename, delete (folders recursively with contents), and create folders. Wi-Fi stays up while the service is active and power saving resumes after exit; a popup shows the connection address on start. The service has a built-in font converter that rasterizes TTF/OTF files uploaded from the browser glyph by glyph into a device FPX1 font and sends it to `/sdcard/font/`, ready to pick in the reading page.
+
+![Provisioning popup](RLCD_CLOCK/tests/setup_dialog_preview.png)
+
+## Configuration and Networking
+
+First-time setup is done through the device portal: a primary Wi-Fi network and an optional backup, with failover to the backup when the primary is repeatedly unavailable; online weather needs a QWeather key and the account-specific API Host (not needed with Open-Meteo); the city can be set manually and defaults to Chengdu; without Wi-Fi you can enter a local time to start in offline mode. The portal also offers a ROM upload entry.
+
+Networking runs on demand: weather is fetched on the hour and to fill missing data, the daily text separately, NTP at startup and scheduled time checks, and network checks and manual sync only on explicit action. Weather and daily text use local caches, short failures do not wipe existing content, and retries are bounded with backoff to avoid repeated Wi-Fi power cycling. Offline mode, low battery, and provisioning block unsuitable background network tasks. Reminders include hourly and all-day alerts and multiple volume levels; alarm and Pomodoro states are independent with conflict protection for identical trigger times.
 
 ## Low-power Design
 
-The firmware reduces unnecessary work while keeping the display visible:
+Built for long-term placement, the design focus is "do as little work as possible while keeping information readable":
 
-- ESP-IDF Dynamic Power Management and FreeRTOS Tickless Idle are enabled. The CPU can scale from `240MHz` down to `40MHz` when load permits, and idle windows automatically enter Light Sleep. Networking, audio, and OTA hold the required performance only while their PM Locks are active.
-- Second-level pages use partial updates; static pages suspend periodic rendering when no event is pending.
-- Temperature, humidity, battery, and history sampling are scheduled according to time of day and charging state.
-- Weather, daily saying, NTP, and OTA work is staggered to avoid startup memory and Wi-Fi peaks.
-- Audio codec resources are released after playback.
-- The Wi-Fi icon follows the real radio state so persistent high-power networking remains visible.
-- OTA keeps percentage, speed, and progress feedback while reducing display-update pressure during downloads.
-- Low-battery mode switches to a minimal display and blocks expensive operations.
+- ESP-IDF Dynamic Power Management and FreeRTOS Tickless Idle are enabled, scaling the CPU from 240MHz down to 40MHz when load permits and entering Light Sleep when idle; networking and audio hold performance temporarily with PM locks.
+- Per-second pages use partial refresh, and static pages suspend periodic drawing when there are no events.
+- Temperature, humidity, battery, and history sampling are scheduled by time of day and charging state; weather, daily text, and NTP are staggered to avoid concentrating memory and Wi-Fi use at startup.
+- Audio codec resources are released as soon as playback ends; game audio runs only on the game page at a fixed 32kHz; the Bluetooth gamepad powers off after 5 minutes idle.
+- The TF card is accessed only when entering games, reading news, or uploading ROMs; the Wi-Fi icon matches the real radio state so you can see whether high-power networking is still running.
+- Low-battery mode switches to a minimal display and blocks high-power operations.
 
-The standalone [Power Demo](docs/Power%20Demo/README.md) under `docs/Power Demo/` explores the minimum-power boundary with retained display output, minute-level wakeups, and minimal peripherals. It does not include the full settings, OTA, multi-page, or Xiaozhi feature set and is not part of the production firmware build.
+`docs/Power Demo/` is a standalone experiment that verifies the power boundary with the screen kept on, minute-level wakeups, and minimal peripherals; it is not part of the production firmware build.
 
 ## Hardware and Software
 
-- Board: [Waveshare ESP32-S3-RLCD-4.2](https://www.waveshare.com/product/esp32-s3-rlcd-4.2.htm).
-- MCU module: ESP32-S3-WROOM-1-N16R8 with 16MB Flash and 8MB PSRAM.
-- Display: 4.2-inch 400 × 300 RLCD.
-- Local devices: RTC, temperature/humidity sensor, battery ADC, and physical buttons.
-- Audio: microphone, codec, power amplifier, and speaker for Xiaozhi AI and alert sounds.
-- Network: Wi-Fi for provisioning, weather, daily saying, NTP, OTA, and diagnostics.
-- Storage: NVS for network and user settings, plus a separate resource partition for replaceable assets.
-- Development framework: ESP-IDF `v5.5.3`; graphical interface: LVGL `v8.4.0`.
+- Board: [Waveshare ESP32-S3-RLCD-4.2](https://www.waveshare.com/product/esp32-s3-rlcd-4.2.htm)
+- MCU: ESP32-S3-WROOM-1-N16R8, 16MB Flash, 8MB PSRAM (Octal 80MHz)
+- Display: 4.2-inch 400 × 300 reflective LCD (RLCD), monochrome 1bpp, forming its image from ambient light with no backlight; the picture is maintained by continuous refreshing and disappears on power loss (unlike e-paper, which retains its image)
+- Storage: onboard TF card slot (SDMMC 1-bit); NVS for configuration and state, and a separate resource partition for updatable assets
+- Peripherals: RTC, temperature and humidity sensor, battery ADC, two physical buttons; ES8311 codec + amplifier + speaker + microphone
+- Network: Wi-Fi (provisioning, weather, file service, ROM upload) and BLE (NimBLE Central/Observer, up to 1 connection)
+- Framework: ESP-IDF `v5.5.3`; GUI: LVGL `v8.4.0`; audio codec: `esp_audio_codec` `v2.4.1`
 
 ## Source Layout
 
-- `RLCD_CLOCK/main/`: application entry point and firmware business modules.
-- `RLCD_CLOCK/components/`: board support, display, audio, resources, and third-party components.
-- `RLCD_CLOCK/partitions.csv`: ESP32-S3 partition table.
-- `RLCD_CLOCK/CMakeLists.txt`: ESP-IDF project entry point.
-- `RLCD_CLOCK/sdkconfig.defaults`: default project configuration.
-- `docs/`: user guides and the standalone Power Demo.
-- `previews/`: every detailed SDL page preview and the generated contact sheets.
-- `.github/`: public firmware build and source-release workflow.
+```
+RLCD_CLOCK/
+├─ main/
+│  ├─ ui/          main menu, weather clock, Pomodoro, games, reading, music, news, settings pages
+│  ├─ news/        news fetch, parse, TF card cache, and background sync (news_store)
+│  ├─ game/        Game Boy emulator: core/adaptation, rendering, ROM saves, audio, gamepad HID/BLE, lifecycle
+│  ├─ book/        TXT / EPUB parsing and pagination
+│  ├─ music/       player and lyrics
+│  ├─ network/     provisioning, weather, file service, ROM upload, HTTP client
+│  ├─ audio/       audio gate, alert sounds, codec management
+│  ├─ input/       physical buttons and gamepad input, global navigation
+│  ├─ core/        task orchestration, metadata, runtime health
+│  └─ assets/      dot-matrix fonts and icons
+├─ components/     board support, display driver, audio, minigb_apu, and other third-party components
+├─ simulator/      SDL page preview generator
+├─ tests/          host unit tests and offline UI previews (source of the images in this document)
+└─ tools/          font / icon generation, dependency direction guard
+```
 
-See the [Contributing Guide](CONTRIBUTING.md) for build and contribution requirements. Start with the [Quick Guide](docs/User.md); see the [Detailed User Guide](docs/User_Detailed.md) for flashing, setup, page settings, and troubleshooting.
+`main/game/engine_api.h` is the only facade the engine layer exposes upward, checked at build time by `tools/check_deps.py`; the UI and input layers must not include `game/` sub-headers directly. Images are rendered offline by same-named scripts under `tests/` using the same fonts and icon dot matrices as the firmware, keeping the document consistent with the display.
 
-## OTA and Custom Resources
+## Build and Flash
 
-The device reads an OTA manifest and downloads an App firmware image. When a public version tag is published, the source repository builds two release artifacts:
+```bash
+cd RLCD_CLOCK
+idf.py set-target esp32s3
+idf.py build
+idf.py -p /dev/cu.usbmodem21101 flash monitor
+```
 
-- `weather_clock_vX.X.X.bin`: App-only image for OTA or address-specific App flashing while preserving the existing partition table and NVS.
-- `weather_clock_vX.X.X_merged.bin`: complete image containing the bootloader, partition table, OTA data, speech models, and App for recovery or partition-layout changes.
+The first build pulls dependencies (LVGL, esp_audio_codec, etc.) per `dependencies.lock` into `RLCD_CLOCK/managed_components/` via the ESP-IDF component manager; that directory is not checked in and needs network access.
 
-OTA cannot update the partition table. When release notes require a full flash, do not use App-only OTA as a substitute. The desktop client can also write custom image resources; built-in assets remain available as a fallback when custom data is absent or invalid.
+Firmware is released on GitHub Release with four artifacts per version, flashed at their own offsets:
 
-## Open-source Origin and Third-Party Licenses
+```bash
+esptool.py --chip esp32s3 -p /dev/cu.usbmodem21101 -b 460800 \
+  --before default_reset --after hard_reset write_flash \
+  --flash_mode dio --flash_size 16MB --flash_freq 80m \
+  0x0 bootloader.bin \
+  0x8000 partition-table.bin \
+  0xf000 ota_data_initial.bin \
+  0x20000 weather_clock.bin
+```
 
-The Xiaozhi AI page is ported and adapted from [`78/xiaozhi-esp32`](https://github.com/78/xiaozhi-esp32), using commit [`7b190b78e4f8dfef14126f6cd478c134b3cd3cd8`](https://github.com/78/xiaozhi-esp32/commit/7b190b78e4f8dfef14126f6cd478c134b3cd3cd8) as the fixed reference baseline.
+Existing devices only need the app at `0x20000` flashed to upgrade. This branch offers no OTA. The app partition is 12MiB; the v1.8 firmware is about 6.13MiB, leaving about 5.87MiB (49%).
 
-`xiaozhi-esp32` is published by Shenzhen Xinzhi Future Technology Co., Ltd. and project contributors under the MIT License. Its copyright notice, complete MIT terms, and disclaimer are preserved in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). The project's non-commercial license applies only to original work owned by this project's maintainer and does not override rights granted by third-party licenses.
+## Known Issues
+
+- Game volume can only be adjusted outside the game and takes effect the next time the game starts.
+- Game saves are written only on pause and exit; cutting power without pausing loses progress.
+- ROM uploads are capped at 1300 KiB per file; copy larger ROMs directly to the TF card.
+- EPUB plain text is capped at 4MB and truncated beyond that; opening a large book has 3 to 4 seconds of unresponsiveness.
+- The AI assistant card on the main menu is a placeholder and stays on the home page when selected.
+
+## Open-source Origin and Licenses
+
+The Game Boy emulator uses the following third-party projects, all under the MIT License with license text kept alongside the source:
+
+- [`Peanut-GB`](https://github.com/deltabeard/Peanut-GB) (`main/game/peanut_gb.h`), Copyright (c) 2018-2023 Mahyar Koshkouei
+- [`minigb_apu`](https://github.com/deltabeard/minigb_apu) (`components/minigb_apu/`), Copyright (c) 2019 Mahyar Koshkouei, Copyright (c) 2017 Alex Baines, based on [MiniGBS](https://github.com/baines/MiniGBS)
+
+The upstream Xiaozhi AI page was ported from [`78/xiaozhi-esp32`](https://github.com/78/xiaozhi-esp32); this branch has removed its page and source, while the MIT copyright notice and disclaimer remain in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## Contributing and Security
 
-Before opening an issue or pull request, read:
-
-- [Contributing Guide](CONTRIBUTING.md)
-- [Security Policy](SECURITY.md)
-
-Do not publish Wi-Fi passwords, QWeather API keys, private API Host configuration, tokens, NVS images, device private keys, absolute local paths, or private service endpoints in issues, logs, screenshots, or commits.
+Read the [contributing guide](CONTRIBUTING.md) and [security policy](SECURITY.md) before opening an issue or pull request. Do not publish Wi-Fi passwords, QWeather API keys, API Hosts, tokens, NVS images, device private keys, absolute local paths, or private service endpoints in issues, logs, screenshots, or commits.
 
 ## Usage Restrictions
 
-This project is provided only for personal study, research, evaluation, and other non-commercial purposes.
-
-**Commercial use is strictly prohibited.**
-
-Without prior written permission from the project owner, maintainer-owned original work may not be used in commercial products, paid services, bulk sales, resale, for-profit distribution, or any other commercial delivery. Third-party components remain governed by their original licenses. See [`LICENSE`](LICENSE) for the full terms.
+This project is for personal study, research, evaluation, and other non-commercial use only. **Commercial use is strictly prohibited.** Without prior written permission from the project owner, no part of the original work owned by the maintainers may be used in commercial products, paid services, bulk sales, resale, or for-profit distribution. Third-party components remain governed by their own licenses; see [`LICENSE`](LICENSE).
