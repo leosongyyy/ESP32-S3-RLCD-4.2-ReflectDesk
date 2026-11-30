@@ -38,7 +38,7 @@ The project targets a desktop weather clock intended to remain powered and reada
 
 Core goals:
 
-- **Always-readable display:** the RLCD retains visible information without continuous repainting.
+- **Always-readable display:** the RLCD reflects ambient light with no backlight and stays readable through low-power partial refreshes; unlike e-paper, it does not hold the image when power is removed.
 - **Demand-driven power use:** page-specific updates stop when a page is hidden, and normal network sessions shut Wi-Fi down when finished.
 - **Offline operation:** the RTC maintains time, and the device can enter offline mode without network configuration.
 - **Stability first:** OTA, audio, display, and network tasks use explicit state and resource guards.
