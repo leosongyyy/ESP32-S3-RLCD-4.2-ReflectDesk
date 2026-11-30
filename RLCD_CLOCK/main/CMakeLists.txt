@@ -47,6 +47,7 @@ idf_component_register(
         "ui/ui_game_bind.cpp"
         "ui/ui_main_menu.cpp"
         "ui/ui_music.cpp"
+        "ui/ui_news.cpp"
         "ui/ui_pomodoro.cpp"
         "ui/ui_reading.cpp"
         "book/book_store.cpp"
@@ -164,6 +165,7 @@ idf_component_register(
         "music/music_meta.cpp"
         "music/music_player.cpp"
         "music/music_lrc.cpp"
+        "news/news_store.cpp"
         "alarm/alarm_replacement_policy.cpp"
         "alarm/alarm_storage.cpp"
         "alarm/reminder_schedule.cpp"
@@ -206,6 +208,7 @@ idf_component_register(
         "game"
         "book"
         "music"
+        "news"
     REQUIRES
         app_bsp
         port_bsp

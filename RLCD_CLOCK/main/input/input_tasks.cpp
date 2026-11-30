@@ -24,6 +24,8 @@
 #include "ui_main_menu.h"
 #include "ui_music.h"
 #include "music/music_player.h"
+#include "ui_news.h"
+#include "news/news_store.h"
 #include "ui_pomodoro.h"
 #include "ui_reading.h"
 #include "ui_settings_activity_state.h"
@@ -149,6 +151,9 @@ void return_to_main_menu()
     if (music_shown()) {
         music_hide();
     }
+    if (news_shown()) {
+        news_hide();
+    }
     if (game_bind_page_active()) {
         game_bind_page_close();
     }
@@ -185,6 +190,10 @@ bool activate_main_menu_selection(TickType_t now)
     } else if (action == MainMenuAction::kMusic) {
         music_prepare_playlist();
         music_show();
+    } else if (action == MainMenuAction::kNews) {
+        // 首次进入加载 TF 卡缓存；本机还没同步过且在线时拉起后台同步。
+        news_store_prepare();
+        news_show();
     } else {
         return false;  // kNone，空模块
     }
@@ -198,6 +207,12 @@ bool activate_main_menu_selection(TickType_t now)
 // 松手时 held 只有几百毫秒 → 判成短按 → BOOT 立刻换 ROM、KEY 立刻重启游戏，
 // 用户看到的现象就是"按两个键退不出去，一松手又进去了"。
 bool s_swallow_until_release = false;
+
+// 主菜单长按 KEY 进模块时 KEY 还按着：模块自己的按键分支会把这次按下
+// 识别成新的 press 边沿、把随后的松手当成「KEY 单击」（音乐/阅读页 =
+// 立刻弹回主页，新闻页 = 误移一条）。置位后 button_task 在所有页面分支
+// 之前把 KEY 的剩余按下时间与松手整段吞掉，松手即清零。
+bool s_swallow_key_release_after_activate = false;
 
 static_assert(kButtonLongPressMs > kButtonDebounceMs,
               "button long-press duration must be longer than debounce duration");
@@ -983,12 +998,16 @@ void handle_bind_page_buttons(bool boot_pressed, bool key_pressed, TickType_t no
 // 主菜单主页的按键语义（独吞这一轮，类似绑定页）：
 //   物理 BOOT 单击   = 右移一格，行优先循环，第一排末尾进第二排，末尾回第一格
 //   物理 BOOT 双击   = 打开手柄绑定页（保留原入口）
-//   物理 KEY  单击   = 左移一格，反向循环
-//   物理 KEY  双击   = 进入当前选中模块（空模块留在主页）
-//   物理 BOOT/KEY 长按 = 预留，当前无动作（回主页用 BOOT+KEY 双键）
+//   物理 KEY  单击   = 左移一格，反向循环（松手立即结算，无需等双击窗口）
+//   物理 KEY  长按   = 按住 ≥800ms 进入当前选中模块（按住途中触发，
+//                      复用音乐页停播时长档；空模块留在主页）
+//   物理 BOOT/KEY 之外的组合 = 预留，无动作（回主页用 BOOT+KEY 双键）
 //   手柄 方向键      = 上下左右移动焦点（边沿触发，不连发）
 //   手柄 A/B         = 进入当前选中模块（边沿触发）
-// 两个物理键的单击都要等双击窗口过去才能结算，避免和双击语义抢。
+// KEY 不再提供双击语义：双击和单击移动共用一键，快速连按移动选单会被判成
+// 双击直接进入模块（左移循环路过游戏卡时就跳进了游戏 ROM 列表页）。长按
+// 需要刻意按住 800ms 才触发，正常移动选单永远不会误进模块。BOOT 的单击/
+// 双击语义保持不变。
 // 进入模块后由这里切到对应工作页 / 设置页，并 main_menu_hide() 唤醒 UI 任务。
 void handle_main_menu_buttons(bool boot_pressed, bool key_pressed, TickType_t now)
 {
@@ -997,8 +1016,6 @@ void handle_main_menu_buttons(bool boot_pressed, bool key_pressed, TickType_t no
     static TickType_t boot_last_release = 0;
     static bool boot_long_handled = false;
     static TickType_t key_since = 0;
-    static TickType_t key_pending_since = 0;    // KEY 单击待结算时刻
-    static TickType_t key_last_release = 0;
     static bool key_long_handled = false;
     static bool pad_dir_was = false;
     static bool pad_action_was = false;
@@ -1013,13 +1030,6 @@ void handle_main_menu_buttons(bool boot_pressed, bool key_pressed, TickType_t no
                            kUiPendingMaxAgeTicks;
         boot_pending_since = 0;
         if (fresh) main_menu_step(1);   // BOOT 单击右移
-    }
-    if (key_pending_since != 0 && !key_pressed &&
-        (TickType_t)(now - key_pending_since) > kBootDoubleClickTicks) {
-        const bool fresh = (TickType_t)(now - key_pending_since) <=
-                           kUiPendingMaxAgeTicks;
-        key_pending_since = 0;
-        if (fresh) main_menu_step(-1);  // KEY 单击左移
     }
 
     // 手柄方向键：边沿触发一次，4 方向。
@@ -1072,28 +1082,31 @@ void handle_main_menu_buttons(bool boot_pressed, bool key_pressed, TickType_t no
         boot_long_handled = false;
     }
 
-    // 物理 KEY：单击左移，双击确认进入当前模块。长按预留无动作。
+    // 物理 KEY：单击左移（松手立即结算），按住 ≥800ms 进入当前选中模块。
+    // 长按在按住途中触发，不等松手：进模块要立刻有反馈。key_long_handled
+    // 保证一次按住只触发一次，松手不再重复。
     if (key_pressed) {
         if (key_since == 0) {
             key_since = now;
             key_long_handled = false;
-            key_pending_since = 0;
+        }
+        if (!key_long_handled &&
+            (TickType_t)(now - key_since) >= kMusicStopHoldTicks) {
+            key_long_handled = true;
+            // 目标页面出现时 KEY 还按着，这次松手必须吞掉（见标志定义处），
+            // 否则音乐/阅读页会把它当成「KEY 单击回主页」立刻弹出。
+            s_swallow_key_release_after_activate = true;
+            ESP_LOGI(TAG, "main menu KEY held %dms: activate",
+                     kMusicStopHoldMs);
+            // 空模块由 activate_main_menu_selection 内部留住主页，不 hide。
+            (void)activate_main_menu_selection(now);
+            return;
         }
     } else {
         if (key_since != 0 && !key_long_handled &&
             button_press_is_short(now - key_since)) {
-            if (key_last_release != 0 &&
-                (TickType_t)(now - key_last_release) <= kBootDoubleClickTicks) {
-                // 双击 KEY = 确认进入。
-                key_last_release = 0;
-                key_pending_since = 0;
-                key_since = 0;
-                // 空模块由 activate_main_menu_selection 内部留住主页，不 hide。
-                (void)activate_main_menu_selection(now);
-                return;
-            }
-            key_last_release = now;
-            key_pending_since = now;   // 单击先挂起，超时结算左移
+            main_menu_step(-1);   // 单击左移，松手立即结算
+            ESP_LOGI(TAG, "main menu KEY click: left");
         }
         key_since = 0;
         key_long_handled = false;
@@ -1307,6 +1320,17 @@ void button_task(void *)
             continue;
         }
 
+        // 主菜单长按进模块后，吞掉 KEY 的剩余按下与这次松手。放在所有页面
+        // 分支之前：目标页面的「KEY 松手」动作（音乐/阅读回主页、新闻移一条、
+        // 天气时钟回主页）都不能被这次跨页移交的释放触发。
+        if (s_swallow_key_release_after_activate) {
+            if (!key_pressed) {
+                s_swallow_key_release_after_activate = false;
+            }
+            vTaskDelay(pdMS_TO_TICKS(kButtonActivePollMs));
+            continue;
+        }
+
         // 主菜单主页：独吞这一轮按键（方向/确认/进入模块）。
         if (main_menu_shown()) {
             handle_main_menu_buttons(boot_pressed, key_pressed, now);
@@ -1429,6 +1453,133 @@ void button_task(void *)
 
             if (key_release) {
                 // 只收页面，不停播。
+                return_to_main_menu();
+                acted = true;
+            }
+            if (acted) notify_ui_task();
+            vTaskDelay(pdMS_TO_TICKS(kGamepadPollMs));
+            continue;
+        }
+
+        // 新闻页：独吞这一轮输入。
+        // 手柄 ◀▶=切分类页签、▲▼=浏览条目、A=开/关选中条目的简介弹窗、
+        // START=手动刷新、B=回主页；物理 BOOT 单击=简介弹窗、双击=手动刷新，
+        // KEY 单击=下一条新闻、双击=切换分类、长按=回主页。
+        // 刷新是后台任务（自动拉起 WiFi），页面先显示缓存再逐步被替换。
+        if (news_shown()) {
+            bool acted = false;
+
+            // 手柄按键用边沿触发（pad_button 是当前电平）
+            static bool a_was = false, b_was = false;
+            static bool left_was = false, right_was = false;
+            static bool up_was = false, down_was = false;
+            static bool start_was = false;
+
+            const bool pad_a = pad_button(GB_BTN_A);
+            const bool pad_b = pad_button(GB_BTN_B);
+            const bool pad_l = pad_button(GB_BTN_LEFT);
+            const bool pad_r = pad_button(GB_BTN_RIGHT);
+            const bool pad_u = pad_button(GB_BTN_UP);
+            const bool pad_d = pad_button(GB_BTN_DOWN);
+            const bool pad_start = pad_button(GB_BTN_START);
+
+            if (pad_l && !left_was) { news_switch_tab(-1); acted = true; }
+            if (pad_r && !right_was) { news_switch_tab(1); acted = true; }
+            if (pad_u && !up_was) { news_move_selection(-1); acted = true; }
+            if (pad_d && !down_was) { news_move_selection(1); acted = true; }
+            if (pad_a && !a_was) { news_toggle_popup(); acted = true; }
+            if (pad_start && !start_was) {
+                if (news_request_refresh()) {
+                    ESP_LOGI(TAG, "news page: manual refresh");
+                }
+                acted = true;
+            }
+
+            a_was = pad_a; left_was = pad_l; right_was = pad_r;
+            up_was = pad_u; down_was = pad_d; start_was = pad_start;
+
+            const bool b_release = !pad_b && b_was;     // B 松开边沿
+            b_was = pad_b;
+
+            // 物理 BOOT：单击 = 简介弹窗，双击 = 手动刷新。
+            // 结算顺序与音乐页一致：先结算过期的单击，再处理新的按下，
+            // 超过 kUiPendingMaxAgeTicks 的候选直接丢弃。
+            static bool boot_was = false, key_was = false;
+            static TickType_t news_boot_pending = 0;
+            if (news_boot_pending != 0 &&
+                (TickType_t)(now - news_boot_pending) > kBootDoubleClickTicks) {
+                const bool fresh = (TickType_t)(now - news_boot_pending) <=
+                                   kUiPendingMaxAgeTicks;
+                news_boot_pending = 0;
+                if (fresh) {
+                    news_toggle_popup();
+                    ESP_LOGI(TAG, "news page: BOOT click, toggle intro popup");
+                    acted = true;
+                }
+            }
+            if (boot_pressed && !boot_was) {
+                if (news_boot_pending != 0 &&
+                    (TickType_t)(now - news_boot_pending) <= kBootDoubleClickTicks) {
+                    news_boot_pending = 0;
+                    if (news_request_refresh()) {
+                        ESP_LOGI(TAG, "news page: BOOT double-click, refresh");
+                    }
+                    acted = true;
+                } else {
+                    news_boot_pending = now;
+                }
+            }
+            boot_was = boot_pressed;
+
+            // 物理 KEY：单击 = 下一条新闻，双击 = 切换到下一个分类，
+            // 按住 ≥800ms = 回主页（唯一无手柄退出路径，复用音乐页停播时长档）。
+            // 候选单击在松手后等双击窗口结算，长按触发时取消候选。
+            static TickType_t news_key_pending = 0;
+            static bool key_hold_fired = false;
+            static TickType_t key_hold_since = 0;
+
+            // 先结算过期的候选单击（与 BOOT 同款顺序：先结算再登记新的）
+            if (news_key_pending != 0 &&
+                (TickType_t)(now - news_key_pending) > kBootDoubleClickTicks) {
+                const bool fresh = (TickType_t)(now - news_key_pending) <=
+                                   kUiPendingMaxAgeTicks;
+                news_key_pending = 0;
+                if (fresh) {
+                    news_move_selection(1);
+                    ESP_LOGI(TAG, "news page: KEY click, next item");
+                    acted = true;
+                }
+            }
+
+            const bool key_press_edge = key_pressed && !key_was;
+            const bool key_release = !key_pressed && key_was;
+            key_was = key_pressed;
+
+            if (key_press_edge) {
+                key_hold_since = now;
+                key_hold_fired = false;
+            }
+            if (key_pressed && !key_hold_fired && key_hold_since != 0 &&
+                (TickType_t)(now - key_hold_since) >= kMusicStopHoldTicks) {
+                key_hold_fired = true;
+                news_key_pending = 0;   // 长按取消候选单击
+                return_to_main_menu();
+                ESP_LOGI(TAG, "news page: KEY held, back to main menu");
+                acted = true;
+            }
+            if (key_release && !key_hold_fired) {
+                if (news_key_pending != 0 &&
+                    (TickType_t)(now - news_key_pending) <= kBootDoubleClickTicks) {
+                    news_key_pending = 0;
+                    news_switch_tab(1);
+                    ESP_LOGI(TAG, "news page: KEY double-click, next tab");
+                    acted = true;
+                } else {
+                    news_key_pending = now;   // 候选单击，等窗口确认
+                }
+            }
+
+            if (b_release) {
                 return_to_main_menu();
                 acted = true;
             }

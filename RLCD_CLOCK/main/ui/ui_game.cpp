@@ -14,6 +14,8 @@
 #include "app_metadata.h"
 #include "battery_runtime_state.h"
 #include "engine_api.h"   // 引擎层唯一 API 面
+#include "music/music_player.h"
+#include "news/news_store.h"
 #include "ota_runtime_state.h"
 #include "ui_battery.h"
 #include "ui_canvas_primitives.h"
@@ -38,6 +40,10 @@
 
 namespace {
 constexpr const char *kGameLogTag = "GamePage";
+// 进游戏前同步等后台音乐归还音频资源的上限（与 game_audio.cpp 的
+// kBackgroundYieldTimeoutMs 一致）：此时必须等 music 的 codec/I2S DMA
+// 真正释放，随后 gameboy_runtime_start() 才能拿到 16KB 连续内部 RAM。
+constexpr uint32_t kGameEntryAudioYieldMs = 800;
 // UI 数据流诊断日志用的 tag。和 RomStore（rom_store 模块）、GamePage（本文件
 // 原有日志）分开，方便按 tag grep 定位是哪一层出的数据。
 constexpr const char *kGameUiLogTag = "GameUI";
@@ -1020,6 +1026,18 @@ bool game_page_prev_rom()
 bool game_page_start_selected()
 {
     if (gameboy_runtime_running()) return true;
+
+    // 进游戏：中止新闻/购物后台同步，并同步等后台音乐把音频资源真正归还。
+    // 关键：必须在这里（gameboy_runtime_start() 分配 16KB 任务栈之前）等，
+    // 不能只发异步 STOP 再指望 game_audio_start() 里的 yield——后者现在是在
+    // 16KB 任务创建之后才跑，来不及。也不能预发 MUSIC_CMD_STOP：它会把状态
+    // 先置 MUSIC_STOPPED，令 music_player_yield_audio() 首行的
+    // `if state==MUSIC_STOPPED return true` 提前返回，等不到播放门归还。
+    // music_player_yield_audio() 自己会发 STOP 并盯住播放门，直到 codec /
+    // 电源锁 / I2S DMA 全部释放才返回，正是这里的同步屏障。
+    news_request_abort();
+    (void)music_player_yield_audio(kGameEntryAudioYieldMs);
+    ESP_LOGI(kGameLogTag, "enter game: news sync aborted, music yielded");
 
     // 先记下候选 ROM：真正落到 NVS 要等 UI 线程看到 running，见 s_session_armed。
     const int index = rom_store_selected();

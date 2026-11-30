@@ -383,8 +383,9 @@ void draw_controls()
     text12(bx[4] + 2, CTRL_LABEL_Y, st.shuffle ? "SHUFFLE 开" : "SHUFFLE 关");
 }
 
-// ---------- LRC 歌词区（上一句居中 + 当前句满宽反白条居中） ----------
+// ---------- LRC 歌词区（下一句居中 + 当前句满宽反白条居中高亮） ----------
 // 有同名 .lrc 且播放位置已进入第一句才绘制；其余情况整块留白。
+// 布局：当前句在反白条内（白色粗体，视觉主体），下一句在其上方普通墨色。
 void draw_lyrics()
 {
     if (!music_lrc_ready()) return;
@@ -393,16 +394,16 @@ void draw_lyrics()
     if (cur < 0) return;
     char line[192];
 
-    // 上一句：整屏水平居中，普通墨色
-    if (cur >= 1) {
-        fit_text(line, sizeof(line), music_lrc_line(cur - 1), 378);
+    // 下一句：整屏水平居中，普通墨色
+    if (cur + 1 < music_lrc_count()) {
+        fit_text(line, sizeof(line), music_lrc_line(cur + 1), 378);
         if (line[0]) {
             const int w = text_width12(line);
             text12((W - w) / 2, LYRIC_PREV_Y, line);
         }
     }
 
-    // 当前句：满宽反白条，白色粗体水平居中
+    // 当前句：满宽反白条，白色粗体水平居中（高亮）
     fit_text(line, sizeof(line), music_lrc_line(cur), 378);
     if (!line[0]) return;
     fill_rect(10, LYRIC_BAR_Y0, 390, LYRIC_BAR_Y1);
@@ -645,7 +646,7 @@ uint32_t music_refresh_player(uint32_t last_version)
     // 换歌时重载同名 .lrc
     if (track_changed)
         reload_lrc_for_track(st.current);
-    // 歌词区（上一句 225..235 + 反白条 239..259）：换歌或行号变化时局刷
+    // 歌词区（下一句 225..235 + 反白条 239..259）：换歌或行号变化时局刷
     const int lrc_cur = music_lrc_ready() ? music_lrc_index_at(st.position_ms) : -1;
     if (track_changed || lrc_cur != s_last.lrc_index)
         redraw_region(0, 222, W - 1, LYRIC_BAR_Y1, draw_lyrics);

@@ -9,6 +9,7 @@
 #include "engine_api.h"         // 引擎层唯一 API 面（含手柄状态）
 #include "local_sensor_state.h" // get_local_sensor_snapshot 温湿度
 #include "music/music_player.h" // 音乐卡显示后台播放状态
+#include "news/news_store.h"    // 新闻卡显示同步状态
 #include "wifi_portal_state.h"  // wifi_station_ip_snapshot WiFi 连接状态
 #include "ui_canvas_primitives.h"
 #include "ui_page_state.h"
@@ -345,7 +346,7 @@ constexpr Card kCards[8] = {
     {"GAMES",        "游戏",     "games_gamepad_34",     MainMenuAction::kGameBoy},
     {"READING",      "阅读",     "reading_book_34",      MainMenuAction::kBookshelf},
     {"MUSIC",        "音乐",     "music_note_34",        MainMenuAction::kMusic},
-    {"NEWS",         "新闻",     "news_file_34",         MainMenuAction::kNone},
+    {"NEWS",         "新闻",     "news_file_34",         MainMenuAction::kNews},
     {"AI ASSISTANT", "AI助手",   "ai_robot_34",          MainMenuAction::kNone},
     {"SETTINGS",     "设置",     "settings_gear_34",     MainMenuAction::kSettings},
 };
@@ -356,7 +357,7 @@ void draw_title_bar()
     text12(6, TITLE_Y + 5, "MAIN MENU", 2);
     int x = 6 + text_width12("MAIN MENU", 2) + 8;
     text12(x, TITLE_Y + 5, "主菜单", 2);
-    const char *ver = "YUAN'S SYS V1.6";
+    const char *ver = "YUAN'S SYS V1.7";
     text12(W - 6 - text_width12(ver), TITLE_Y + 8, ver);
 }
 
@@ -442,6 +443,25 @@ void draw_music_status(int y, int cx)
     text12_center(cx, y + 90, line);
 }
 
+// 新闻卡状态行：同步中显示「连接WiFi中/正在同步」，空闲显示最近同步
+// 时间（HH:MM 更新），还没进过新闻页（store 未初始化或无缓存）显示未同步。
+// store 只在进新闻页时 prepare，这里只读状态、绝不拉起 WiFi，保持「默认无网」。
+// draw_card 与 update_main_menu 共用，保证「判脏」和「实际绘制」永远一致。
+void news_status_text(char *out, size_t cap)
+{
+    // 时间「HH:MM」最长 6 字节，同步文案最长 14 字节，16 够放且让编译器
+    // 能证明「%s 更新」不会截断 24 字节的输出缓冲。
+    char raw[16];
+    news_sync_status_text(raw, sizeof(raw));
+    if (raw[0] == '\0' || std::strcmp(raw, "--") == 0) {
+        std::snprintf(out, cap, "未同步");
+    } else if (std::strchr(raw, ':') != nullptr) {
+        std::snprintf(out, cap, "%s 更新", raw);
+    } else {
+        std::snprintf(out, cap, "%s", raw);
+    }
+}
+
 // 今日阅读秒数：NVS 读一次缓存 5 秒，避免每秒一次 NVS 访问。
 uint32_t reading_today_seconds()
 {
@@ -522,8 +542,10 @@ void draw_card(int i, const struct tm *local, bool selected)
         text12_center(cx, y + 83, line);
     } else if (i == 4) {  // music
         draw_music_status(y, cx);
-    } else if (i == 5) {  // news
-        text12_center(cx, y + 83, "12 NEW");
+    } else if (i == 5) {  // news：同步状态行（见 news_status_text）
+        char line[24];
+        news_status_text(line, sizeof(line));
+        text12_center(cx, y + 83, line);
     } else if (i == 6) {  // ai
         text12_center(cx, y + 83, "READY");
     } else {  // settings
@@ -728,6 +750,7 @@ bool update_main_menu(const struct tm *local, int battery_percent)
     static char last_music_key[160] = "";
     static char last_read_key[32] = "";
     static char last_game_key[32] = "";
+    static char last_news_status[24] = "";
 
     char time_key[64];
     snprintf(time_key, sizeof(time_key), "%04d%02d%02d%02d%02d",
@@ -781,6 +804,12 @@ bool update_main_menu(const struct tm *local, int battery_percent)
              static_cast<int>(game_history_today_seconds() / 60));
     const bool game_changed = std::strcmp(game_key, last_game_key) != 0;
 
+    // 新闻卡：比实际显示的同步状态文本（同步中/HH:MM 更新/未同步），
+    // 进新闻页同步完、回到主菜单时这张卡会自动局刷成新状态。
+    char news_status[24];
+    news_status_text(news_status, sizeof(news_status));
+    const bool news_changed = std::strcmp(news_status, last_news_status) != 0;
+
     // 天气卡片状态行（星期几 / 节气）按天变化，跨天重画卡片 0。
     // 这里直接比「实际要显示的文本」，而不是比日期数字：绘制函数在拿不到
     // 本地时间时画的是占位「周三」，只有比文本才能保证判定与画面一致。
@@ -796,7 +825,7 @@ bool update_main_menu(const struct tm *local, int battery_percent)
 
     if (!time_changed && !pct_changed && !env_changed && !bt_changed &&
         !wifi_changed && !pomo_changed && !date_changed && !music_changed &&
-        !read_changed && !game_changed)
+        !read_changed && !game_changed && !news_changed)
         return false;
 
     if (time_changed) {
@@ -835,6 +864,11 @@ bool update_main_menu(const struct tm *local, int battery_percent)
     if (game_changed) {
         std::strncpy(last_game_key, game_key, sizeof(last_game_key) - 1);
         redraw_card(2, s_selection == 2);
+    }
+    if (news_changed) {
+        std::strncpy(last_news_status, news_status,
+                     sizeof(last_news_status) - 1);
+        redraw_card(5, s_selection == 5);
     }
     if (date_changed) {
         std::strncpy(last_weather_status, weather_status,

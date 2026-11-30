@@ -19,6 +19,13 @@
 static constexpr int kRlcdSpiClockHz = 5 * 1000 * 1000;
 static constexpr int kRlcdTxChunkBytes = 2048;
 static constexpr int kRlcdOtaTxChunkBytes = 512;
+// PSRAM 帧缓冲的数据要经内部 DMA 弹跳缓冲上屏，弹跳缓冲按 tx 块现场分配。
+// BLE 手柄 + WiFi 同时挂着时内部 DMA 堆可能只剩一两 KB 连续块，2048B 的
+// 常规块会连续分配失败，刷屏中途断掉，表现为半屏新半屏旧（用户看到
+// 「子页面只显示左边」）。刷屏前查一次 DMA 最大连续块，不够放常规块
+// （含队列开销余量）就自动降级到 512B 小块。
+static constexpr size_t kRlcdTxDmaHeadroomBytes =
+    static_cast<size_t>(kRlcdTxChunkBytes) * 2;
 static constexpr int kRlcdTxRetryCount = 4;
 static constexpr int kRlcdOtaTxRetryCount = 8;
 static constexpr int kRlcdTxRetryBaseDelayMs = 2;
@@ -555,12 +562,25 @@ bool DisplayPort::RLCD_Sendbuffera(uint8_t *Data, int len) {
     int offset = 0;
     bool all_chunks_queued = true;
     const bool quiet = Display_IsDmaConservativeMode();
-    const int max_chunk = quiet ? kRlcdOtaTxChunkBytes : kRlcdTxChunkBytes;
+    // esp_lcd 每次 tx_color 都要一块内部 priv TX buffer，且 tx_color 是
+    // 异步排队、buffer 要等队列排空才释放。BLE 手柄 + 音乐 + WiFi 同时
+    // 挂起时 DMA 碎片化（实测 dma_largest≈1600），一次刷屏把 8 块 2048
+    // 全排队会让 priv buffer 累积耗尽，连续 setup_dma_priv_buffer 失败、
+    // 刷屏断在 offset=4096。只在函数开头判断一次 DMA 无效。
+    // 修法：每块前按实时 DMA 余量选块，紧张时用 512 块且每块后加一次
+    // barrier 排空队列释放 buffer，任何时刻只留一个 DMA 传输在途。
     while (offset < len) {
+        int max_chunk = kRlcdTxChunkBytes;
+        if (quiet ||
+            heap_caps_get_largest_free_block(MALLOC_CAP_DMA) <
+                kRlcdTxDmaHeadroomBytes) {
+            max_chunk = kRlcdOtaTxChunkBytes;
+        }
         int chunk = len - offset;
         if (chunk > max_chunk) {
             chunk = max_chunk;
         }
+        const bool need_barrier = max_chunk == kRlcdOtaTxChunkBytes;
 
         const esp_err_t err = RlcdTransmitWithRetry(quiet, [&]() {
             return esp_lcd_panel_io_tx_color(io_handle,
@@ -581,6 +601,11 @@ bool DisplayPort::RLCD_Sendbuffera(uint8_t *Data, int len) {
             break;
         }
         offset += chunk;
+        // 小块路径同步排空，避免异步排队累积耗尽 DMA priv buffer。
+        if (need_barrier && !RLCD_WaitForPendingColorTransfers()) {
+            all_chunks_queued = false;
+            break;
+        }
     }
     bool queue_drained = RLCD_WaitForPendingColorTransfers();
     return all_chunks_queued && queue_drained;

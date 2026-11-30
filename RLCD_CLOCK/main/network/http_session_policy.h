@@ -45,8 +45,15 @@ constexpr HttpSessionRetryAction http_session_retry_action(
     bool connection_failed,
     bool transient_timeout,
     bool certificate_verification_failed,
-    HttpTlsTrustMode trust_mode)
+    HttpTlsTrustMode trust_mode,
+    bool incomplete_data = false)
 {
+    // chunked 正文中途断流（ESP_ERR_HTTP_INCOMPLETE_DATA）是 keep-alive 连接
+    // 被服务端提前关闭的可恢复错误，重建连接重试一次通常就能拿全数据。
+    // 不重建会直接放弃整批抓取（新闻 5 个分类曾因此全军覆没）。
+    if (incomplete_data && !reconnect_attempted) {
+        return HttpSessionRetryAction::kReconnectSameTrust;
+    }
     if (connection_failed && used_existing_client && !reconnect_attempted) {
         return HttpSessionRetryAction::kReconnectSameTrust;
     }

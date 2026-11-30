@@ -20,6 +20,9 @@ struct HttpBuffer {
 
 struct HttpTextSessionPolicy {
     int first_qweather_timeout_ms = 0;
+    // 非空时覆盖默认 UA（ESP32 HTTP Client）。smzdm 等站点对非浏览器 UA
+    // 返回腾讯验证码挑战页，购物分类需要伪装成浏览器才能拿到真实数据。
+    const char *user_agent = nullptr;
 };
 
 struct HttpTextRequestStats {
@@ -88,6 +91,7 @@ private:
     HttpTextRequestStats last_request_stats_ = {};
     int64_t started_us_ = 0;
     int first_qweather_timeout_ms_ = 0;
+    const char *user_agent_ = nullptr;
     uint8_t trust_mode_ = 0;
     bool allow_reuse_ = true;
     bool transaction_locked_ = false;

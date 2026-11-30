@@ -15,6 +15,7 @@
 
 #include <atomic>
 
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_pm.h>
 #include <esp_rom_sys.h>
@@ -39,6 +40,10 @@ constexpr uint32_t kPausedPollMs = 20;
 std::atomic<bool> s_display_owner{false};
 std::atomic<bool> s_run_request{false};
 std::atomic<bool> s_running{false};
+// ready 门闸：16KB 模拟器任务必须先于 6KB 音频任务创建（堆最空时先拿大块），
+// 但首帧必须等音频会话 init 完再跑，否则对 0xFF10-0xFF3F 的初始化写入丢失。
+// start() 在 game_audio_start() 成功后 release，失败也 release（静音运行）。
+std::atomic<bool> s_audio_ready{false};
 std::atomic<bool> s_paused{false};
 // 推屏（SPI 阻塞传输）进行中的标记。强杀任务前必须确认它为 false，
 // 否则 SPI 驱动会停在半途，之后整块屏的刷新全乱。
@@ -183,6 +188,23 @@ void save_cart_ram_if_dirty()
 
 void gameboy_task_entry(void *)
 {
+    // ready 门闸：start() 现在先建本任务（16KB 大块，趁堆最空），再起 6KB
+    // 音频任务；但首帧必须等音频会话 init 完才跑，否则音频任务 setup 的
+    // 寄存器写入会与首帧的 APU 访问竞争。放在 esp_task_wdt_add 之前等，
+    // 这样等待期间不喂狗也不会触发 TWDT panic。
+    while (!s_audio_ready.load(std::memory_order_acquire) &&
+           s_run_request.load(std::memory_order_acquire)) {
+        vTaskDelay(1);
+    }
+    if (!s_run_request.load(std::memory_order_acquire)) {
+        // 启动已被 stop() 取消。按正常退出路径一样清句柄、publish 前先置
+        // running=false，否则 stop() 的等待循环会白等 2s 再强杀已删任务。
+        s_task_handle = nullptr;
+        s_running.store(false);
+        vTaskDelete(nullptr);
+        return;
+    }
+
     int64_t next_deadline_us = esp_timer_get_time() + game_config::kFramePeriodUs;
     int64_t last_stats_us = esp_timer_get_time();
     int64_t loop_started_us = esp_timer_get_time();
@@ -424,6 +446,9 @@ bool gameboy_runtime_start(void)
         return true;
     }
     set_last_error("");
+    // 门闸复位：上一局 stop() 已复位，这里再兜一次底，确保本次首帧一定
+    // 等到本局音频 init 完才放行，不受任何残留 true 影响。
+    s_audio_ready.store(false, std::memory_order_release);
 
     if (!rom_store_mount()) {
         set_last_error(rom_store_diagnostic());
@@ -502,14 +527,11 @@ bool gameboy_runtime_start(void)
                   0,
                   true);
 
-    // 音频会话必须在模拟器任务**之前**起：模拟器第一帧就会往
-    // 0xFF10-0xFF3F 写声卡寄存器，那时若 APU 还没 minigb_apu_audio_init()，
-    // audio_write 会因 s_apu_ctx 为空而静默丢掉这批初始化写入——游戏可能
-    // 一直没声音，直到它下一次重新配置声卡。
-    // 失败（例如整点提示音正占着门）不阻塞游戏：这一局静音运行，
-    // 原因已在 game_audio 里打日志。
-    (void)game_audio_start();
-
+    // 【大块优先】先创建 16KB 的模拟器任务，此刻堆最空；随后再起 6KB 的
+    // 音频任务。若反过来先起音频（先开音乐再进游戏时音乐任务/codec/DMA
+    // 已把内部 RAM 切碎），6KB+DMA 先占位会让 16KB 连续块分不出来。
+    // 任务创建后并不会立刻跑首帧——gameboy_task_entry 开头的 ready 门闸
+    // 会挡住它，直到下面 game_audio_start() 完成 init 再放行。
     if (xTaskCreatePinnedToCore(gameboy_task_entry,
                                 kTaskName,
                                 game_config::kTaskStackBytes,
@@ -517,21 +539,33 @@ bool gameboy_runtime_start(void)
                                 (UBaseType_t)game_config::kTaskPriority,
                                 &s_task_handle,
                                 (BaseType_t)game_config::kTaskCoreId) != pdPASS) {
+        ESP_LOGE(kRuntimeLogTag,
+                 "game task create failed: internal_free=%u internal_largest=%u "
+                 "dma_largest=%u psram_free=%u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
         s_task_handle = nullptr;
         s_run_request.store(false);
+        s_audio_ready.store(false, std::memory_order_release);
         gameboy_display_owner_store(false);
         if (s_pm_lock) {
             (void)esp_pm_lock_release(s_pm_lock);
         }
-        // 音频会话已经在上面起了，失败分支必须一并收掉：泄漏的 codec 会
-        // 一直占着提示音互斥门，此后所有整点提示音都被永久挡住。
-        game_audio_stop();
+        // 音频还没起（顺序已反转），这里不再调 game_audio_stop()——
+        // 不要 stop 一个根本没起的会话。
         game_emu_stop();
         rom_store_unload();
         set_last_error("模拟器任务创建失败");
         return false;
     }
 
+    // 音频在任务创建之后 init。game_audio_start() 内部会 yield 掉仍在收尾
+    // 的后台音乐，成功后释放门闸；失败（例如整点提示音正占着门）也放行——
+    // 这一局静音运行，总比把游戏任务永远卡在门闸后强。
+    (void)game_audio_start();
+    s_audio_ready.store(true, std::memory_order_release);
     s_running.store(true);
 
     ESP_LOGI(kRuntimeLogTag,
@@ -616,6 +650,7 @@ void gameboy_runtime_stop(void)
     // LVGL 认为已经刷完、dirty 清空 → 退出游戏后屏幕永远停在最后一帧 GB 画面。
     gameboy_display_owner_store(false);
     s_paused.store(false);
+    s_audio_ready.store(false, std::memory_order_release);
     s_running.store(false);
     gameboy_pad_release_all();
 

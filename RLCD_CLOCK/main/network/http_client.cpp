@@ -36,6 +36,7 @@ constexpr size_t kCStringTerminatorSize = 1;
 constexpr size_t kHttpPreviewBufferSize = kHttpPreviewMaxChars + kCStringTerminatorSize;
 constexpr const char *kHttpAcceptHeaderName = "Accept";
 constexpr const char *kHttpAcceptHeader = "application/json,text/plain,*/*";
+constexpr const char *kHttpUserAgentHeaderName = "User-Agent";
 constexpr const char *kHttpAcceptEncodingHeaderName = "Accept-Encoding";
 constexpr const char *kHttpAcceptEncodingHeader = "identity";
 constexpr const char *kQweatherApiKeyHeader = "X-QW-Api-Key";
@@ -209,13 +210,20 @@ esp_err_t set_http_header_checked(esp_http_client_handle_t client,
 }
 
 esp_err_t configure_http_request_headers(esp_http_client_handle_t client,
-                                         const char *api_key)
+                                         const char *api_key,
+                                         const char *user_agent)
 {
     esp_err_t err = set_http_header_checked(client, kHttpAcceptHeaderName, kHttpAcceptHeader);
     if (err == ESP_OK) {
         err = set_http_header_checked(client,
                                       kHttpAcceptEncodingHeaderName,
                                       kHttpAcceptEncodingHeader);
+    }
+    // 非空 UA 覆盖 esp_http_client 默认值（ESP32 HTTP Client）。smzdm 等
+    // 站点对非浏览器 UA 返回腾讯验证码挑战页，购物分类必须伪装浏览器。
+    if (err == ESP_OK && cstr_nonempty(user_agent)) {
+        err = set_http_header_checked(client, kHttpUserAgentHeaderName,
+                                      user_agent);
     }
     if (err == ESP_OK && cstr_nonempty(api_key)) {
         err = set_http_header_checked(client, kQweatherApiKeyHeader, api_key);
@@ -317,6 +325,7 @@ HttpTextSession::HttpTextSession(bool allow_reuse,
       first_qweather_timeout_ms_(policy.first_qweather_timeout_ms > 0
                                      ? policy.first_qweather_timeout_ms
                                      : 0),
+      user_agent_(policy.user_agent),
       allow_reuse_(allow_reuse)
 {
 }
@@ -438,7 +447,8 @@ bool HttpTextSession::prepare_client(const char *url,
         if (esp_http_client_set_url(handle, url) == ESP_OK &&
             esp_http_client_set_user_data(handle, &buffer_) == ESP_OK &&
             esp_http_client_set_timeout_ms(handle, timeout_ms) == ESP_OK &&
-            configure_http_request_headers(handle, api_key) == ESP_OK) {
+            configure_http_request_headers(handle, api_key,
+                                           user_agent_) == ESP_OK) {
             *reused_client = true;
             ++reused_request_count_;
             return true;
@@ -453,6 +463,9 @@ bool HttpTextSession::prepare_client(const char *url,
     config.event_handler = http_event_handler;
     config.user_data = &buffer_;
     config.timeout_ms = timeout_ms;
+    // 跟随 301/302 等重定向：smzdm 的规范路径带斜杠，非规范路径会 301，
+    // 不跟随就会拿到空壳页。qweather/rebang 无重定向，此配置对其无副作用。
+    config.max_redirection_count = 3;
     if (trust_mode == HttpTlsTrustMode::kQweatherLegacyCa) {
         config.cert_pem = kQweatherCaDvR36Pem;
     } else {
@@ -467,7 +480,9 @@ bool HttpTextSession::prepare_client(const char *url,
     trust_mode_ = trust_mode_value;
     strlcpy(origin_url_, url, sizeof(origin_url_));
     if (configure_http_request_headers(
-            static_cast<esp_http_client_handle_t>(client_), api_key) != ESP_OK) {
+            static_cast<esp_http_client_handle_t>(client_),
+            api_key,
+            user_agent_) != ESP_OK) {
         cleanup_client();
         return false;
     }
@@ -571,7 +586,8 @@ esp_err_t HttpTextSession::get(const char *url,
             err == ESP_ERR_HTTP_CONNECT,
             transient_timeout,
             tls_flags != 0,
-            trust_mode);
+            trust_mode,
+            err == ESP_ERR_HTTP_INCOMPLETE_DATA);
         if (retry == HttpSessionRetryAction::kReconnectSameTrust) {
             reconnect_attempted = true;
             cleanup_client();

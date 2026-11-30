@@ -36,6 +36,8 @@
 #include "ui_main_menu.h"
 #include "ui_music.h"
 #include "music/music_player.h"
+#include "ui_news.h"
+#include "news/news_store.h"
 #include "ui_pomodoro.h"
 #include "ui_reading.h"
 #include "pomodoro/pomodoro_classic.h"
@@ -79,6 +81,7 @@ enum class VisibleAuxiliaryPage {
     kPomodoro,
     kReading,
     kMusic,
+    kNews,
 };
 
 static_assert(kUiInfoPageOtaFallbackPollMs > 0,
@@ -166,6 +169,10 @@ void ui_task(void *)
     // 音乐页（静态展示）：只在首次进入和状态栏分钟/电量变化时重画。
     int music_last_min = -1;
     int music_last_batt = -999;
+    // 新闻页：数据版本 + 首帧/状态栏标记，逻辑与音乐页一致。
+    uint32_t news_last_version = 0;
+    int news_last_min = -1;
+    int news_last_batt = -999;
     regular_app_task_mark_ready(RegularAppTaskId::kUi);
 
     for (;;) {
@@ -361,6 +368,59 @@ void ui_task(void *)
                 continue;
             }
 
+            // 新闻页：独占这一帧。首帧全量绘制；数据版本（后台同步逐分类
+            // 完成）/页签/选中变化时局刷内容区，状态栏分钟/电量变化只擦
+            // 状态栏那一条。输入任务通过 news_hide() 退出。
+            if (news_shown() && !battery.low_battery_mode) {
+                pad_service_ensure();
+                pad_service_notify_visible();
+                build_news_ui();
+                if (news_root() &&
+                    visible_auxiliary_page != VisibleAuxiliaryPage::kNews) {
+                    show_page(news_root());
+                    visible_auxiliary_page = VisibleAuxiliaryPage::kNews;
+                    news_last_version = 0;
+                    news_last_min = -1;
+                    news_last_batt = -999;
+                }
+                const int news_battery =
+                    battery_snapshot_valid ? battery.percent : -1;
+                if (news_last_min == -1) {
+                    // 首帧：整页绘制（含中文字库加载）。
+                    news_redraw_all(cached_local_valid ? &local : nullptr,
+                                    news_battery);
+                    if (cached_local_valid) news_last_min = local.tm_min;
+                    news_last_batt = news_battery;
+                    news_refresh_content(&news_last_version);  // 同步内容基线
+                    refresh_now = true;
+                } else {
+                    // 内容区：数据版本 / 页签 / 选中变化时局刷。
+                    if (news_refresh_content(&news_last_version)) {
+                        refresh_now = true;
+                    }
+                    // 走马灯：选中标题超宽时每 300ms 滚动一步（局部刷新）
+                    if (news_marquee_tick()) {
+                        refresh_now = true;
+                    }
+                    if ((cached_local_valid && local.tm_min != news_last_min) ||
+                        (news_battery >= 0 && news_battery != news_last_batt)) {
+                        // 状态栏时间/电量变化：只擦状态栏那一条。
+                        news_refresh_status_bar(cached_local_valid ? &local : nullptr,
+                                                news_battery);
+                        if (cached_local_valid) news_last_min = local.tm_min;
+                        news_last_batt = news_battery;
+                        refresh_now = true;
+                    }
+                }
+                if (refresh_now) lv_refr_now(nullptr);
+                Lvgl_unlock();
+                // 走马灯激活时缩短轮询间隔（滚动步进节奏），否则保持 1 秒省电
+                (void)ulTaskNotifyTake(pdTRUE, news_marquee_active()
+                                           ? pdMS_TO_TICKS(300)
+                                           : pdMS_TO_TICKS(1000));
+                continue;
+            }
+
             // 番茄钟页：与主菜单一样独占这一帧。每秒推进计时并按事件局刷，
             // 手柄 A/上下键通过 notify_ui_task() 立即唤醒，B/LB+RB 由输入任务
             // 调 pomodoro_hide() 退出。计时基准是单调时钟，B 返回后数据继续走。
@@ -553,6 +613,12 @@ void ui_task(void *)
             // 从音乐页退出后恢复工作页。
             if (visible_auxiliary_page == VisibleAuxiliaryPage::kMusic &&
                 !music_shown()) {
+                visible_auxiliary_page = VisibleAuxiliaryPage::kNone;
+                restore_active_work_page_after_aux(false);
+            }
+            // 从新闻页退出后恢复工作页。
+            if (visible_auxiliary_page == VisibleAuxiliaryPage::kNews &&
+                !news_shown()) {
                 visible_auxiliary_page = VisibleAuxiliaryPage::kNone;
                 restore_active_work_page_after_aux(false);
             }

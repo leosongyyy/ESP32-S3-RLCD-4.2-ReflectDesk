@@ -135,10 +135,12 @@ inline constexpr const char *kSaveFileSuffix = ".sav";
 // （CGB 双速 + HDMA 分支 + 嵌套回调），再叠加 game_fb_push_line() 的
 // 瓦片写入与 esp_log 的 vprintf，8192 在深栈 ROM 上会直接溢出踩相邻任务。
 inline constexpr uint32_t kTaskStackBytes = 16384;
-// 注意：本工程的任务优先级刻度是 network=4 / ui=3 / button=2，
-// 规格里的 6 会把 ui_task 与 button_task 直接饿死（游戏运行中按键无响应），
-// 因此模拟器任务取 1：永远让位给按键、UI 与网络任务。
-inline constexpr int kTaskPriority = 1;
+// 优先级刻度：network=4 / ui=3 / button=2。模拟器任务取 5（工程内常驻任务
+// 最高，高于 network=4），让进游戏后模拟器能独占 CPU/DMA/PSRAM 跑满帧；
+// 进游戏时会调用 news_request_abort() 关掉 news_sync 后台同步让出资源。
+// 取 5 安全：configMAX_PRIORITIES 默认 25。游戏任务主循环每帧 vTaskDelay(1)
+// 主动让出，button_task(2)/ui_task(3) 仍有窗口响应「按住双键 1.5 秒退出」。
+inline constexpr int kTaskPriority = 5;
 inline constexpr int kTaskCoreId = 1;                       // 与 ui_task 同核
 
 // Game Boy 一帧的真实时长：70224 cycle / 4194304 Hz = 16743us。
