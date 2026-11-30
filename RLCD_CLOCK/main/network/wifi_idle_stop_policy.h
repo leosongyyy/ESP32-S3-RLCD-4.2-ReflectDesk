@@ -7,6 +7,7 @@ struct WifiIdleStopPolicyInput {
     bool requested = false;
     bool radio_on = false;
     bool setup_portal_active = false;
+    bool file_service_active = false;
     bool ota_active = false;
     bool network_lock_active = false;
 };
@@ -16,6 +17,7 @@ constexpr bool wifi_idle_stop_allowed(const WifiIdleStopPolicyInput &input)
     return input.requested &&
            input.radio_on &&
            !input.setup_portal_active &&
+           !input.file_service_active &&
            !input.ota_active &&
            !input.network_lock_active;
 }

@@ -1,19 +1,28 @@
 #!/usr/bin/env python3
-"""离线预览「MAIN MENU 主菜单」新首页在 400x300 反射屏上的样子。
+"""离线预览「MAIN MENU 主菜单」在 400x300 反射屏上的样子。
 
 1bit 电子纸，无灰度、无抗锯齿。所有元素转成点阵：
   - 文字统一用 Fusion Pixel 12px 取模字库（tools/gen_pixel_font.py 生成，
     tests/fusion_pixel_font.py），不再依赖系统字体，预览与固件共用点阵
-  - 图标用 Lucide SVG（tests/icons/lucide/）经 lucide_raster.py 栅格化
+  - 8 个模块卡片图标用 pixelarticons（tests/icons/pixelart/），纯填充路径，
+    走 lr.pixelart_icon() 裁墨迹 + 最近邻放大，与音乐页 pixelart 图标同源
+  - 顶栏状态栏与底部 dpad 仍用 Lucide：pixelarticons 免费集没有湿度、
+    蓝牙、十字方向键这三类图标，混着换会风格断裂
 
-⚠ 这是版式预览，不是固件实现。确认后才会写进 LVGL。
+⚠ 这是离线版式预览，图标点阵与固件同源（tests/lucide_raster.py），
+  固件实际绘制见 main/ui/ui_main_menu.cpp。
 运行：python3 RLCD_CLOCK/tests/mainmenu_preview.py
 """
+
+import pathlib
 
 from PIL import Image, ImageDraw
 
 import lucide_raster as lr
 import pixel_font as pf
+
+PIX_DIR = pathlib.Path(__file__).resolve().parent / "icons" / "pixelart"
+LUCIDE_DIR = pathlib.Path(__file__).resolve().parent / "icons" / "lucide"
 
 W, H = 400, 300
 INK, PAPER = 0, 255   # 1bit：0 黑，255 白
@@ -80,7 +89,7 @@ ICON_KW = dict(ss=1, width_px=1)
 
 # 日期时间同一行：09:41 大字(scale=2, 宽 56px) + 2026-11-24 小字(负字距宽 50px)
 pt(6, 6, "09:41", scale=2)                 # y≈6..24
-pt(68, 10, "2026-11-24", extra=-1)         # y≈10..22
+pt(70, 10, "2026-11-24", extra=-1)   # 与固件 text12 返回的 cursor+8 对齐         # y≈10..22
 
 # 「18px 图标 + 文字」组，按整组墨宽居中到槽中心（与固件 draw_icon_text_group 一致）
 def icon_text_group(icon_name, text, cx):
@@ -153,12 +162,33 @@ cards = [
 ]
 
 ICON_NAMES = {
-    "weather": "cloud-sun", "pomodoro": "timer", "games": "gamepad-2",
-    "reading": "book-open", "music": "music", "news": "newspaper",
-    "ai": "bot", "settings": "settings",
+    "weather": "cloud-sun", "pomodoro": "clock", "games": "gamepad",
+    "reading": "book-open", "music": "music", "news": "file-text",
+    "ai": "robot", "settings": "settings",
 }
 ICON_SIZE = 34
-MODULE_ICON_KW = dict(ss=1, stroke=1.0)   # 34px 模块图标 1 倍硬边，线宽沿用原 SVG stroke-width
+
+# 设置卡不走 pixelart：它要和设置页题头那颗齿轮同形状，
+# 因此直接用 Lucide settings 放大到 34px，参数与 tools/gen_menu_icons.py 一致。
+LUCIDE_CARD_ICONS = {
+    "settings": dict(ss=1, width_px=3),
+}
+
+
+def pa_icon(name, size):
+    """直接调用固件同源的 lr.pixelart_icon：24px 精确点阵 → 裁墨迹 → 最近邻放大居中。
+
+    不能按 34/24=1.417 倍直接矢量光栅化，那会把 1px 的缝和齿吃掉（齿轮糊成
+    黑块、纸页断线）。这份输出与 tools/gen_menu_icons.py 写进固件的点阵一致。
+    """
+    return lr.pixelart_icon(name, size)
+
+
+def card_icon(key, size):
+    if key in LUCIDE_CARD_ICONS:
+        return lr.render_svg(LUCIDE_DIR / (ICON_NAMES[key] + ".svg"), size,
+                             **LUCIDE_CARD_ICONS[key])
+    return pa_icon(ICON_NAMES[key], size)
 
 for i, (en, zh, key) in enumerate(cards):
     col, row = i % 4, i // 4
@@ -171,7 +201,7 @@ for i, (en, zh, key) in enumerate(cards):
         frame(x + 3, y + 3, x + CARD_W - 3, y + CARD_H - 3)
         frame(x + 4, y + 4, x + CARD_W - 4, y + CARD_H - 4)
     cx = x + CARD_W // 2
-    img.paste(lr.icon(ICON_NAMES[key], ICON_SIZE, **MODULE_ICON_KW),
+    img.paste(card_icon(key, ICON_SIZE),
               (cx - ICON_SIZE // 2, y + 10))
     # 英文副标题用 8px 小字库（比 12px 中文小一圈），长词用负字距收紧；
     # 中文主标题下移，两者之间留出约 4px 行间距
@@ -191,20 +221,15 @@ for i, (en, zh, key) in enumerate(cards):
             else:
                 frame(bx, y + 84, bx + 6, y + 90)
     elif key == "games":
-        pt_center(cx, y + 83, "HI 12480")
+        # 今日游玩时长，与固件 draw_card 同款单行写法（三字，与阅读卡同宽）
+        pt_center(cx, y + 83, "已游玩20min")
     elif key == "reading":
-        pt(x + 8, y + 83, "38%")
-        for k in range(6):
-            bx = x + 36 + k * 8
-            if k < 2:
-                rect(bx, y + 84, bx + 6, y + 90)
-            else:
-                frame(bx, y + 84, bx + 6, y + 90)
+        # 书库总数 + 今日阅读时长，单行「已阅读25min」，与固件 draw_card 同款
+        pt_center(cx, y + 83, "已阅读25min")
     elif key == "music":
-        pt_center(cx, y + 81, "NOW PLAYING", extra=-1)
-        for k, hh in enumerate((3, 5, 8, 4, 9, 6, 3, 8, 5)):
-            bx = x + 18 + k * 7
-            rect(bx, y + 101 - hh, bx + 4, y + 101)
+        # 后台播放状态：8px 标签 + 12px 歌名，与固件 draw_music_status 同款两行
+        pts_center(cx, y + 80, "NOW PLAYING", extra=-1)
+        pt_center(cx, y + 90, "晴天")
     elif key == "news":
         pt_center(cx, y + 83, "12 NEW")
     elif key == "ai":
@@ -242,7 +267,7 @@ for k in range(4):
 
 out = "mainmenu_preview.png"
 img.resize((W * 3, H * 3), Image.NEAREST).save(out)
-print("wrote", out, "字体: 主字库+8px英文小字库")
+print("wrote", out, "图标: pixelarticons 34px")
 
 # 越界自检
 for y in range(H):

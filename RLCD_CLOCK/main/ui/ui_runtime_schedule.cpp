@@ -6,6 +6,7 @@
 #include "app_runtime_timing.h"
 #include "app_tick_time.h"
 #include "battery_runtime_state.h"
+#include "file_service.h"
 #include "network_diagnostics_state.h"
 #include "sensor_time.h"
 #include "ui_info_page_state.h"
@@ -73,6 +74,7 @@ UiRuntimeSurfaceSnapshot ui_runtime_surface_snapshot_load()
 {
     return {
         setup_portal_active_load(),
+        file_service_engaged_load(),
         settings_page_requested(),
         info_page_requested(),
         network_diag_page_requested(),

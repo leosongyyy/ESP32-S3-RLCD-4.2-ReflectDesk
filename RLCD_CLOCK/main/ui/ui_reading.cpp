@@ -14,6 +14,7 @@
 #include "local_sensor_state.h" // get_local_sensor_snapshot 温湿度
 #include "wifi_portal_state.h"  // wifi_station_ip_snapshot WiFi 状态
 #include "ui_canvas_primitives.h"
+#include "ui_status_bar.h"
 #include "ui_page_state.h"
 
 #include "assets/book_covers.h"
@@ -250,23 +251,86 @@ int cjk16_width(const char *s)
 }
 
 
-// ---------- 12px 中英混排（与主菜单模块名同一套字形） ----------
-// 字库就绪时中文取自 TF 卡全字库、ASCII 取自内置 fusion_pixel_12；
-// 未就绪时整体回退 zh_font_16，排版度量也同步回退。
-void text_body(int x, int y, const char *s, bool bold = false, bool ink = true)
+// ---------- UI 文字（永远 fusion_pixel_12.bin，不随阅读字体切换） ----------
+// 面板、标题、书架、底栏等界面文字统一走 UI 字库实例；字库缺失时回退 zh_font_16。
+void text_ui(int x, int y, const char *s, bool bold = false, bool ink = true)
 {
     if (!s || !*s) return;
-    if (!book_font_ready()) {
+    if (!book_font_ui_ready()) {
         // 12px 行顶换算到 16px 行顶差 5px，否则底部按钮文案会掉出屏幕。
         cjk16(x, y - 5, s, bold, ink);
         return;
     }
-    const int ascent = book_font_ascent();
+    const int ascent = book_font_ui_ascent();
     const char *p = s;
     int cx = x;
     while (*p) {
         const uint32_t cp = utf8_next(&p);
         if (cp < 0x80) {
+            const auto *g = find_glyph12(cp);
+            if (g && g->row_bytes) {
+                const int glyph_top = (y + ascent) - (g->yoff + g->h);
+                blit_glyph(g, fusion_pixel_12_bits, cx, glyph_top, 1, ink, bold);
+                cx += g->dw + (bold ? 1 : 0);
+            } else {
+                cx += 6;
+            }
+        } else {
+            const BookGlyph *g = book_font_ui_glyph(cp);
+            if (!g) { cx += book_font_ui_full_w(); continue; }
+            for (int r = 0; r < g->h; ++r) {
+                for (int c = 0; c < g->w; ++c) {
+                    if (g->bits[r * g->row_bytes + c / 8] & (1 << (7 - (c % 8))))
+                        put(cx + g->xoff + c, y + g->ytop + r, ink);
+                }
+            }
+            if (bold) {
+                for (int r = 0; r < g->h; ++r) {
+                    for (int c = 0; c < g->w; ++c) {
+                        if (g->bits[r * g->row_bytes + c / 8] & (1 << (7 - (c % 8))))
+                            put(cx + g->xoff + c + 1, y + g->ytop + r, ink);
+                    }
+                }
+            }
+            cx += g->dw + (bold ? 1 : 0);
+        }
+    }
+}
+
+int text_ui_width(const char *s)
+{
+    if (!s || !*s) return 0;
+    if (!book_font_ui_ready()) return cjk16_width(s);
+    const char *p = s;
+    int adv = 0;
+    while (*p) {
+        const uint32_t cp = utf8_next(&p);
+        if (cp < 0x80) {
+            const auto *g = find_glyph12(cp);
+            adv += g ? g->dw : 6;
+        } else {
+            adv += book_font_ui_full_w();
+        }
+    }
+    return adv;
+}
+
+// ---------- 阅读正文（跟随「字体」页签切换的字库） ----------
+// 只有正文两处（普通模式与全屏）用这套；字库未就绪回退 zh_font_16。
+void text_body(int x, int y, const char *s, bool bold = false, bool ink = true)
+{
+    if (!s || !*s) return;
+    if (!book_font_ready()) {
+        cjk16(x, y - 5, s, bold, ink);
+        return;
+    }
+    const int ascent = book_font_ascent();
+    const bool font_ascii = book_font_has_ascii();
+    const char *p = s;
+    int cx = x;
+    while (*p) {
+        const uint32_t cp = utf8_next(&p);
+        if (cp < 0x80 && !font_ascii) {
             const auto *g = find_glyph12(cp);
             if (g && g->row_bytes) {
                 const int glyph_top = (y + ascent) - (g->yoff + g->h);
@@ -295,24 +359,6 @@ void text_body(int x, int y, const char *s, bool bold = false, bool ink = true)
             cx += g->dw + (bold ? 1 : 0);
         }
     }
-}
-
-int text_body_width(const char *s)
-{
-    if (!s || !*s) return 0;
-    if (!book_font_ready()) return cjk16_width(s);
-    const char *p = s;
-    int adv = 0;
-    while (*p) {
-        const uint32_t cp = utf8_next(&p);
-        if (cp < 0x80) {
-            const auto *g = find_glyph12(cp);
-            adv += g ? g->dw : 6;
-        } else {
-            adv += book_font_full_w();
-        }
-    }
-    return adv;
 }
 
 // ---------- 图标 ----------
@@ -394,83 +440,7 @@ void draw_cover(const char *id, int x, int y)
     }
 }
 
-// ---------- 状态栏（与主菜单、番茄钟同款） ----------
-constexpr int STATUS_H = 32;
-constexpr int ICON_CX[5] = {170, 225, 300, 322, 365};
-
-bool wifi_connected()
-{
-    char ip[kWifiStationIpTextLen] = {};
-    return wifi_station_ip_snapshot(ip, sizeof(ip));
-}
-
-void draw_time(const struct tm *local)
-{
-    char buf[32];
-    int hh = local ? local->tm_hour : 9;
-    int mm = local ? local->tm_min : 41;
-    int year = local ? local->tm_year + 1900 : 2026;
-    int mon = local ? local->tm_mon + 1 : 11;
-    int day = local ? local->tm_mday : 24;
-    snprintf(buf, sizeof(buf), "%02d:%02d", hh, mm);
-    text12(6, 6, buf, 2);
-    snprintf(buf, sizeof(buf), "%04d-%02d-%02d", year, mon, day);
-    text12(68, 10, buf, 1, -1);
-}
-
-void draw_battery(int battery_percent)
-{
-    char pctbuf[12];
-    int pct = battery_percent < 0 ? 75 : battery_percent;
-    snprintf(pctbuf, sizeof(pctbuf), "%d%%", pct);
-    int group_w = 28 + 3 + text_width12(pctbuf);
-    int bx = ICON_CX[4] - group_w / 2;
-    rect_frame(bx, 10, bx + 24, 22);
-    fill_rect(bx + 25, 14, bx + 27, 18);
-    int filled = (pct >= 75) ? 4 : (pct >= 50) ? 3 : (pct >= 25) ? 2 : (pct > 0) ? 1 : 0;
-    for (int k = 0; k < 4; ++k) {
-        int qx = bx + 2 + k * 5;
-        if (k < filled) fill_rect(qx, 12, qx + 3, 20);
-        else rect_frame(qx, 12, qx + 3, 20);
-    }
-    text12(bx + 31, 12, pctbuf);
-}
-
-void draw_icon_text_group(const char *icon, const char *text, int cx)
-{
-    int group_w = 18 + 2 + text_width12(text);
-    int sx = cx - group_w / 2;
-    draw_icon(icon, sx, 7);
-    text12(sx + 20, 11, text);
-}
-
-void draw_env(float temperature, float humidity, bool sensor_ok)
-{
-    char tbuf[16], hbuf[16];
-    if (sensor_ok) {
-        snprintf(tbuf, sizeof(tbuf), "%.0f°C", temperature);
-        snprintf(hbuf, sizeof(hbuf), "%.0f%%", humidity);
-    } else {
-        snprintf(tbuf, sizeof(tbuf), "--°C");
-        snprintf(hbuf, sizeof(hbuf), "--%%");
-    }
-    draw_icon_text_group("thermometer_sun_18", tbuf, ICON_CX[0]);
-    draw_icon_text_group("droplets_18", hbuf, ICON_CX[1]);
-}
-
-void draw_status_bar(const struct tm *local, int battery_percent)
-{
-    float temperature = 0.0f, humidity = 0.0f;
-    const bool sensor_ok = get_local_sensor_snapshot(&temperature, &humidity,
-                                                     nullptr, nullptr);
-    draw_time(local);
-    draw_env(temperature, humidity, sensor_ok);
-    draw_icon(wifi_connected() ? "wifi_18" : "wifi_off_18", ICON_CX[2] - 9, 7);
-    draw_icon(pad_state() == PAD_STATE_READY ? "bluetooth_18" : "bluetooth_off_18",
-              ICON_CX[3] - 9, 7);
-    draw_battery(battery_percent);
-    fill_rect(0, STATUS_H, W - 1, STATUS_H + 2);
-}
+constexpr int STATUS_H = kStatusBarHeight;
 
 // ---------- 底栏 ----------
 constexpr int BAR_Y = 282;
@@ -484,19 +454,19 @@ void draw_action_bar(bool reader, int dot_index)
         draw_icon("chevron_left_12", 8, BAR_Y + 4);
         draw_icon("chevron_right_12", 22, BAR_Y + 4);
         int x = text12(38, BAR_TEXT_TOP, "PAGE");
-        text_body(x + 4, BAR_TEXT_TOP, "翻页");
+        text_ui(x + 4, BAR_TEXT_TOP, "翻页");
         vline(96, BAR_Y + 3, H - 3);
 
         rounded_fill(102, BAR_Y + 4, 116, BAR_Y + 15, 2);
         text12(107, BAR_Y + 6, "A", 1, 0, false);
         x = text12(121, BAR_TEXT_TOP, "OPEN");
-        text_body(x + 4, BAR_TEXT_TOP, "打开");
+        text_ui(x + 4, BAR_TEXT_TOP, "打开");
         vline(228, BAR_Y + 3, H - 3);
 
         rounded_fill(234, BAR_Y + 4, 248, BAR_Y + 15, 2);
         text12(239, BAR_Y + 6, "B", 1, 0, false);
         x = text12(253, BAR_TEXT_TOP, "BACK");
-        text_body(x + 4, BAR_TEXT_TOP, "返回");
+        text_ui(x + 4, BAR_TEXT_TOP, "返回");
 
         for (int k = 0; k < 5; ++k) {
             int bx = W - 40 + k * 9;
@@ -512,25 +482,25 @@ void draw_action_bar(bool reader, int dot_index)
 
     rounded_fill(38, BAR_Y + 4, 54, BAR_Y + 15, 2);
     text12(41, BAR_Y + 6, "A2", 1, 0, false);
-    text_body(60, BAR_TEXT_TOP, "全屏");
+    text_ui(60, BAR_TEXT_TOP, "全屏");
     vline(92, BAR_Y + 3, H - 3);
 
     rounded_fill(98, BAR_Y + 4, 114, BAR_Y + 15, 2);
     text12(101, BAR_Y + 6, "ST", 1, 0, false);
     int x = text12(120, BAR_TEXT_TOP, "MARK");
-    text_body(x + 4, BAR_TEXT_TOP, "书签");
+    text_ui(x + 4, BAR_TEXT_TOP, "书签");
     vline(178, BAR_Y + 3, H - 3);
 
     rounded_fill(184, BAR_Y + 4, 200, BAR_Y + 15, 2);
     text12(187, BAR_Y + 6, "SE", 1, 0, false);
     x = text12(206, BAR_TEXT_TOP, "TOC");
-    text_body(x + 4, BAR_TEXT_TOP, "目录");
+    text_ui(x + 4, BAR_TEXT_TOP, "目录");
     vline(258, BAR_Y + 3, H - 3);
 
     rounded_fill(264, BAR_Y + 4, 278, BAR_Y + 15, 2);
     text12(269, BAR_Y + 6, "B", 1, 0, false);
     x = text12(283, BAR_TEXT_TOP, "BACK");
-    text_body(x + 4, BAR_TEXT_TOP, "返回");
+    text_ui(x + 4, BAR_TEXT_TOP, "返回");
 
     for (int k = 0; k < 5; ++k) {
         int bx = W - 40 + k * 9;
@@ -560,8 +530,8 @@ void cell_origin(int local_index, int *x, int *y)
 // 书名截断：16px 中文一行最多 7 字，超了补三个 ASCII 点。
 void draw_cjk_clipped(int x, int top, const char *s, int max_width)
 {
-    if (text_body_width(s) <= max_width) {
-        text_body(x, top, s);
+    if (text_ui_width(s) <= max_width) {
+        text_ui(x, top, s);
         return;
     }
     char buf[128];
@@ -569,12 +539,12 @@ void draw_cjk_clipped(int x, int top, const char *s, int max_width)
     size_t len = std::strlen(buf);
     while (len > 0) {
         buf[len] = '\0';
-        if (text_body_width(buf) + 12 <= max_width) break;
+        if (text_ui_width(buf) + 12 <= max_width) break;
         do { --len; } while (len > 0 &&
                               (static_cast<unsigned char>(buf[len]) & 0xC0) == 0x80);
     }
     std::strncat(buf, "...", sizeof(buf) - std::strlen(buf) - 1);
-    text_body(x, top, buf);
+    text_ui(x, top, buf);
 }
 
 void draw_ascii_clipped(int x, int top, const char *s, int max_width)
@@ -643,7 +613,7 @@ void draw_shelf_cell(int local_index, bool selected)
 void draw_shelf_header()
 {
     int x = text12(10, SHELF_HEADER_TOP + 2, "BOOKS", 1, 0, true, true);
-    text_body(x + 5, SHELF_HEADER_TOP + 2, "书库", true);
+    text_ui(x + 5, SHELF_HEADER_TOP + 2, "书库", true);
 
     char buf[96];
     if (s_notice[0]) {
@@ -660,11 +630,11 @@ void draw_shelf_empty()
     const int cx = W / 2;
     const char *line1 = "未检测到书";
     const char *line2 = "把 .txt 拷到 TF 卡 /sdcard/book";
-    text_body(cx - text_body_width(line1) / 2, 110, line1, true);
-    text_body(cx - text_body_width(line2) / 2, 140, line2);
+    text_ui(cx - text_ui_width(line1) / 2, 110, line1, true);
+    text_ui(cx - text_ui_width(line2) / 2, 140, line2);
     const char *diag = book_store_diagnostic();
     if (diag && std::strcmp(diag, "ok") != 0) {
-        text_body(cx - text_body_width(diag) / 2, 170, diag);
+        text_ui(cx - text_ui_width(diag) / 2, 170, diag);
     }
 }
 
@@ -696,17 +666,10 @@ constexpr int RAIL_X = 350, RAIL_W = 34;
 constexpr int BAR_X = 390, BAR_W = 6;
 constexpr int kLineBytes = 128;
 
-int page_percent(int page, int total)
-{
-    if (total <= 0) return 0;
-    int pct = (page + 1) * 100 / total;
-    return pct > 100 ? 100 : pct;
-}
-
 void draw_reader_header()
 {
     int x = text12(10, 40, "READING", 1, 0, true, true);
-    text_body(x + 5, 40, "阅读", true);
+    text_ui(x + 5, 40, "阅读", true);
 
     char buf[48];
     std::snprintf(buf, sizeof(buf), "PAGE %d / %d", book_store_current_page() + 1,
@@ -716,18 +679,17 @@ void draw_reader_header()
 
 void draw_reader_rail()
 {
-    const int page = book_store_current_page();
-    const int total = book_store_page_count();
-    const int pct = page_percent(page, total);
+    // 进度按全书字节百分比（跨章窗口，页号只在本章内有意义）。
+    const int pct = book_store_percent();
 
     rect_frame(RAIL_X, BOX_Y0, RAIL_X + RAIL_W - 1, BOX_Y0 + RAIL_W - 1);
-    draw_bookmark(RAIL_X + 11, BOX_Y0 + 9, book_store_is_bookmarked(page));
+    draw_bookmark(RAIL_X + 11, BOX_Y0 + 9, book_store_is_bookmarked_here());
 
     rect_frame(RAIL_X, BOX_Y0 + 42, RAIL_X + RAIL_W - 1, BOX_Y0 + 42 + RAIL_W - 1);
     draw_list_icon(RAIL_X + 9, BOX_Y0 + 52);
     // 目录/书签弹层打开时，把对应的右栏方框画成双线，提示当前落在哪个弹层。
     if (s_panel_open) {
-        const int top = (s_panel_tab == 1) ? BOX_Y0 : BOX_Y0 + 42;
+        const int top = (s_panel_tab >= 1) ? BOX_Y0 : BOX_Y0 + 42;
         rect_frame(RAIL_X + 1, top + 1, RAIL_X + RAIL_W - 2, top + RAIL_W - 2);
     }
 
@@ -745,8 +707,6 @@ void draw_reader_rail()
 void draw_reader_footer()
 {
     hline(0, W - 1, 262);
-    const int page = book_store_current_page();
-    const int total = book_store_page_count();
 
     // 本次阅读时长，从打开这本书开始算。
     int session_min = 0;
@@ -764,20 +724,21 @@ void draw_reader_footer()
     } else {
         std::snprintf(tbuf, sizeof(tbuf), "%d min", total_min);
     }
-    std::snprintf(lbuf, sizeof(lbuf), "%d pages", total - page - 1);
+    std::snprintf(lbuf, sizeof(lbuf), "CH %d/%d", book_store_current_chapter() + 1,
+                  book_store_toc_count());
 
     int x = text12(10, 268, "TIME");
-    text_body(x + 4, 268, "本次");
+    text_ui(x + 4, 268, "本次");
     x = text12(x + 4 + 32 + 4, 268, sbuf);
     vline(x + 6, 266, 278);
 
     x = text12(x + 16, 268, "TOTAL");
-    text_body(x + 4, 268, "累计");
+    text_ui(x + 4, 268, "累计");
     x = text12(x + 4 + 32 + 4, 268, tbuf);
     vline(x + 6, 266, 278);
 
     x = text12(x + 16, 268, "LEFT");
-    text_body(x + 4, 268, "剩余");
+    text_ui(x + 4, 268, "剩余");
     text12(x + 4 + 32 + 4, 268, lbuf);
     draw_icon("chevron_right_12", 386, 266);
 }
@@ -794,7 +755,7 @@ void draw_reader_body()
         bool gap = false;
         line[0] = '\0';
         book_store_copy_line(page, i, line, sizeof(line), &gap);
-        if (line[0]) text_body(BODY_LEFT, y, line);
+        if (line[0]) text_body(BODY_LEFT, y, line);   // 正文，跟随字体切换
         y += pitch;
         if (gap) y += gap_pitch;
     }
@@ -805,7 +766,7 @@ void draw_reader_body()
     // 左下角的临时提示（书签已满之类），和右下角页码错开。
     // 这行是中文，必须走 12px 中文字库，text12 只有 ASCII 位图。
     if (s_reader_notice[0]) {
-        text_body(BOX_X0 + 8, BOX_Y1 - 13, s_reader_notice);
+        text_ui(BOX_X0 + 8, BOX_Y1 - 13, s_reader_notice);
     }
 }
 
@@ -837,37 +798,40 @@ PanelLayout panel_layout()
 
 int panel_item_count()
 {
+    if (s_panel_tab == 2) return book_store_font_count();
     return s_panel_tab == 0 ? book_store_toc_count() : book_store_bookmark_count();
 }
 
-// 目录弹层的条目文案：目录 tab 用章节标题，书签 tab 用该页第一行。
+// 目录弹层的条目文案：目录 tab 用章节标题，书签 tab 用该页第一行，
+// 字体 tab 用字库文件名 + 字号。
 void panel_item_label(int i, char *buf, int cap)
 {
     buf[0] = '\0';
     if (i < 0) return;
+    if (s_panel_tab == 2) {
+        const char *n = book_store_font_name(i);
+        if (!n) return;
+        char base[64];
+        std::snprintf(base, sizeof(base), "%s", n);
+        char *dot = std::strrchr(base, '.');
+        if (dot) *dot = '\0';
+        std::snprintf(buf, cap, "%s %dpx", base, book_store_font_px(i));
+        return;
+    }
     if (s_panel_tab == 0) {
         book_store_toc_title(i, buf, cap);
         return;
     }
-    const int page = book_store_bookmark_page(i);
-    if (page < 0) return;
-    bool gap = false;
-    book_store_copy_line(page, 0, buf, cap, &gap);
-    if (!buf[0]) std::snprintf(buf, cap, "第 %d 页", page + 1);
-}
-
-int panel_item_page(int i)
-{
-    if (i < 0) return -1;
-    return s_panel_tab == 0 ? book_store_toc_page(i) : book_store_bookmark_page(i);
+    // 书签 tab：显示建书签时那页的首行摘录（按字节锚点存，跨窗口有效）。
+    book_store_bookmark_label(i, buf, cap);
 }
 
 // 按宽度截断后绘制，ink=false 用于反白行。
 void draw_body_clipped(int x, int y, const char *s, int max_w, bool ink)
 {
     if (!s || !*s) return;
-    if (text_body_width(s) <= max_w) {
-        text_body(x, y, s, false, ink);
+    if (text_ui_width(s) <= max_w) {
+        text_ui(x, y, s, false, ink);
         return;
     }
     char buf[128];
@@ -875,22 +839,22 @@ void draw_body_clipped(int x, int y, const char *s, int max_w, bool ink)
     size_t len = std::strlen(buf);
     while (len > 0) {
         buf[len] = '\0';
-        if (text_body_width(buf) + 12 <= max_w) break;
+        if (text_ui_width(buf) + 12 <= max_w) break;
         do { --len; } while (len > 0 &&
                               (static_cast<unsigned char>(buf[len]) & 0xC0) == 0x80);
     }
     std::strncat(buf, "...", sizeof(buf) - std::strlen(buf) - 1);
-    text_body(x, y, buf, false, ink);
+    text_ui(x, y, buf, false, ink);
 }
 
 void draw_panel_tabs(const PanelLayout &p)
 {
-    const char *labels[2] = {"目录", "书签"};
-    for (int t = 0; t < 2; ++t) {
+    const char *labels[3] = {"目录", "书签", "字体"};
+    for (int t = 0; t < 3; ++t) {
         const int x = p.x0 + 18 + t * 78;
         const bool on = (s_panel_tab == t);
-        text_body(x, p.tab_y, labels[t], on);
-        if (on) fill_rect(x, p.tab_y + 13, x + text_body_width(labels[t]) - 1,
+        text_ui(x, p.tab_y, labels[t], on);
+        if (on) fill_rect(x, p.tab_y + 13, x + text_ui_width(labels[t]) - 1,
                           p.tab_y + 14);
     }
     hline(p.x0 + 8, p.x1 - 8, p.y0 + 26);
@@ -899,9 +863,9 @@ void draw_panel_tabs(const PanelLayout &p)
 void draw_panel_empty(const PanelLayout &p, const char *line1, const char *line2)
 {
     const int cx = (p.x0 + p.x1) / 2;
-    text_body(cx - text_body_width(line1) / 2, p.y0 + 96, line1, true);
+    text_ui(cx - text_ui_width(line1) / 2, p.y0 + 96, line1, true);
     if (line2 && *line2)
-        text_body(cx - text_body_width(line2) / 2, p.y0 + 122, line2);
+        text_ui(cx - text_ui_width(line2) / 2, p.y0 + 122, line2);
 }
 
 void draw_reader_panel()
@@ -915,13 +879,15 @@ void draw_reader_panel()
 
     // 长按书签的结果提示画在页签这一行的右端，全屏时底栏没有位置放。
     if (s_reader_notice[0]) {
-        const int w = text_body_width(s_reader_notice);
-        text_body(p.x1 - 14 - w, p.tab_y, s_reader_notice);
+        const int w = text_ui_width(s_reader_notice);
+        text_ui(p.x1 - 14 - w, p.tab_y, s_reader_notice);
     }
 
     const int count = panel_item_count();
     if (count <= 0) {
-        if (s_panel_tab == 0) {
+        if (s_panel_tab == 2) {
+            draw_panel_empty(p, "/font 里还没有字库", "文件服务网页可一键转换");
+        } else if (s_panel_tab == 0) {
             draw_panel_empty(p, "未识别到章节标题", "换个带「第X章」的 TXT 试试");
         } else {
             draw_panel_empty(p, "还没有书签", "阅读时按 ST 可以加一个");
@@ -943,10 +909,21 @@ void draw_reader_panel()
             panel_item_label(i, label, sizeof(label));
             draw_body_clipped(p.x0 + 12, y, label, p.x1 - p.x0 - 74, !on);
             char pbuf[16];
-            const int page = panel_item_page(i);
-            std::snprintf(pbuf, sizeof(pbuf), "P.%d", page < 0 ? 0 : page + 1);
-            const int w = text_width12(pbuf);
-            text12(p.x1 - 12 - w, y + 1, pbuf, 1, 0, !on);
+            if (s_panel_tab == 2) {
+                // 字体页签右侧标出当前生效的那个。
+                pbuf[0] = '\0';
+                if (i == book_store_active_font_index()) {
+                    std::snprintf(pbuf, sizeof(pbuf), "使用中");
+                }
+            } else if (s_panel_tab == 0) {
+                std::snprintf(pbuf, sizeof(pbuf), "%d%%", book_store_toc_percent(i));
+            } else {
+                pbuf[0] = '\0';
+            }
+            if (pbuf[0]) {
+                const int w = text_width12(pbuf);
+                text12(p.x1 - 12 - w, y + 1, pbuf, 1, 0, !on);
+            }
         }
         // 长目录给一条右侧滚动条，省得用户以为只有这么多章。
         if (count > p.rows) {
@@ -985,7 +962,7 @@ void draw_fullscreen_reader()
         bool gap = false;
         line[0] = '\0';
         book_store_copy_line(page, i, line, sizeof(line), &gap);
-        if (line[0]) text_body(FULL_LEFT, y, line);
+        if (line[0]) text_body(FULL_LEFT, y, line);   // 正文，跟随字体切换
         y += pitch;
         if (gap) y += gap_pitch;
     }
@@ -1013,8 +990,8 @@ void draw_reader()
     int x = BOX_X0 + 8;
     if (b) {
         if (b->title_zh[0]) {
-            text_body(x, head_top, b->title_zh, true);
-            x += text_body_width(b->title_zh);
+            text_ui(x, head_top, b->title_zh, true);
+            x += text_ui_width(b->title_zh);
         }
         if (b->title_en[0]) {
             x = text12(x + (b->title_zh[0] ? 8 : 0), head_top, b->title_en);
@@ -1031,7 +1008,7 @@ void draw_reader()
     draw_reader_rail();
     draw_reader_footer();
 
-    int dots = page_percent(book_store_current_page(), book_store_page_count()) / 21 + 1;
+    int dots = book_store_percent() / 21 + 1;
     if (dots > 5) dots = 5;
     draw_action_bar(true, dots);
 }
@@ -1205,9 +1182,9 @@ int reading_selection()
 void reading_turn_page(int delta)
 {
     if (book_store_page_count() <= 0) return;
-    const int next = book_store_current_page() + delta;
     s_reader_notice[0] = '\0';
-    if (book_store_goto_page(next)) bump_state();
+    // 翻页跨段/跨章时 book_store 内部会自动载入新的章节窗口。
+    if (book_store_advance_page(delta)) bump_state();
 }
 
 // ---------- 书签 / 目录弹层 ----------
@@ -1220,19 +1197,17 @@ void reading_panel_open(int tab)
 {
     if (s_view != ReadingView::kReader) return;
     s_panel_open = true;
-    s_panel_tab = (tab == 1) ? 1 : 0;
+    s_panel_tab = (tab >= 0 && tab <= 2) ? tab : 0;
     s_panel_sel = 0;
     s_panel_scroll = 0;
     if (s_panel_tab == 0) {
-        // 目录默认停在当前位置之前最近的一条，翻目录时不用从头找。
-        const int cur = book_store_current_page();
-        const int n = book_store_toc_count();
-        int best = 0;
-        for (int i = 0; i < n; ++i) {
-            if (book_store_toc_page(i) <= cur) best = i;
-            else break;
-        }
-        s_panel_sel = best;
+        // 目录默认停在当前章节，翻目录时不用从头找。
+        const int cur = book_store_current_chapter();
+        s_panel_sel = (cur >= 0 && cur < book_store_toc_count()) ? cur : 0;
+    } else if (s_panel_tab == 2) {
+        book_store_refresh_fonts();
+        const int cur = book_store_active_font_index();
+        s_panel_sel = cur >= 0 ? cur : 0;
     }
     bump_state();
 }
@@ -1260,21 +1235,40 @@ void reading_panel_move(int delta)
 void reading_panel_switch_tab(int dir)
 {
     if (!s_panel_open || dir == 0) return;
-    const int next = (dir > 0) ? 1 : 0;
+    int next = s_panel_tab + dir;
+    if (next < 0) next = 0;
+    if (next > 2) next = 2;
     if (next == s_panel_tab) return;
     s_panel_tab = next;
     s_panel_sel = 0;
     s_panel_scroll = 0;
+    if (s_panel_tab == 2) {
+        book_store_refresh_fonts();
+        const int cur = book_store_active_font_index();
+        s_panel_sel = cur >= 0 ? cur : 0;
+    }
     bump_state();
 }
 
 void reading_panel_activate()
 {
     if (!s_panel_open) return;
-    const int page = panel_item_page(s_panel_sel);
-    if (page >= 0) {
-        s_reader_notice[0] = '\0';
-        book_store_goto_page(page);
+    if (s_panel_tab == 2) {
+        // 字体切换不关弹层，用户能继续挑下一个；结果提示画在页签行右端。
+        if (book_store_select_font(s_panel_sel)) {
+            std::snprintf(s_reader_notice, sizeof(s_reader_notice), "已切换并重新分页");
+        } else {
+            std::snprintf(s_reader_notice, sizeof(s_reader_notice), "%s",
+                          book_store_diagnostic());
+        }
+        bump_state();
+        return;
+    }
+    s_reader_notice[0] = '\0';
+    if (s_panel_tab == 0) {
+        book_store_goto_chapter(s_panel_sel);
+    } else if (s_panel_tab == 1) {
+        book_store_bookmark_goto(s_panel_sel);
     }
     s_panel_open = false;
     bump_state();
@@ -1283,12 +1277,11 @@ void reading_panel_activate()
 int reading_toggle_bookmark()
 {
     if (s_view != ReadingView::kReader) return -1;
-    const int page = book_store_current_page();
-    const int r = book_store_toggle_bookmark(page);
+    const int r = book_store_toggle_bookmark(book_store_current_page());
     if (r > 0) {
-        std::snprintf(s_reader_notice, sizeof(s_reader_notice), "已加书签 P.%d", page + 1);
+        std::snprintf(s_reader_notice, sizeof(s_reader_notice), "已加书签");
     } else if (r == 0) {
-        std::snprintf(s_reader_notice, sizeof(s_reader_notice), "已删书签 P.%d", page + 1);
+        std::snprintf(s_reader_notice, sizeof(s_reader_notice), "已删书签");
     } else {
         std::snprintf(s_reader_notice, sizeof(s_reader_notice), "书签已满 8 个");
     }
@@ -1301,12 +1294,16 @@ int reading_toggle_bookmark()
 void reading_panel_bookmark()
 {
     if (!reading_panel_shown()) return;
+    if (s_panel_tab == 2) return;   // 字体页签不掺和书签
 
     if (s_panel_tab == 1 && book_store_bookmark_count() > 0) {
-        const int page = book_store_bookmark_page(s_panel_sel);
-        if (page < 0) return;
-        book_store_toggle_bookmark(page);
-        std::snprintf(s_reader_notice, sizeof(s_reader_notice), "已删书签 P.%d", page + 1);
+        if (s_panel_sel < 0 || s_panel_sel >= book_store_bookmark_count()) return;
+        // 长按选中的书签 = 删除（按锚点删，不动阅读位置）。
+        char label[24];
+        book_store_bookmark_label(s_panel_sel, label, sizeof(label));
+        if (book_store_bookmark_remove(s_panel_sel)) {
+            std::snprintf(s_reader_notice, sizeof(s_reader_notice), "已删书签 %s", label);
+        }
         // 删完列表变短，选中项跟着收一格，免得指到空行。
         const int left = book_store_bookmark_count();
         if (s_panel_sel >= left) s_panel_sel = left > 0 ? left - 1 : 0;
@@ -1316,11 +1313,8 @@ void reading_panel_bookmark()
 
     reading_toggle_bookmark();
     if (s_panel_tab == 1) {
-        // 刚加的书签按页号插在中间，选中项跟过去，用户能立刻看见。
-        const int cur = book_store_current_page();
-        for (int i = 0; i < book_store_bookmark_count(); ++i) {
-            if (book_store_bookmark_page(i) == cur) { s_panel_sel = i; break; }
-        }
+        // 刚加的书签按锚点插在中间，选中第一项让用户能立刻看见。
+        s_panel_sel = 0;
         bump_state();
     }
 }
@@ -1367,7 +1361,7 @@ void reading_redraw_all(const struct tm *local, int battery_percent)
     fill_rect(0, 0, W - 1, H - 1, false);
     // 全屏阅读时状态栏不画，省得两套版式互相擦。
     if (!(s_view == ReadingView::kReader && s_fullscreen))
-        draw_status_bar(local, battery_percent);
+        status_bar_draw(s_canvas, s_buf, status_bar_system_data(local, battery_percent));
     if (s_view == ReadingView::kReader) draw_reader();
     else draw_shelf();
     invalidate_rect(0, 0, W - 1, H - 1);
@@ -1378,7 +1372,7 @@ void reading_refresh_status_bar(const struct tm *local, int battery_percent)
     if (!s_buf) return;
     if (s_fullscreen) return;   // 全屏没有状态栏
     fill_rect(0, 0, W - 1, STATUS_H + 2, false);
-    draw_status_bar(local, battery_percent);
+    status_bar_draw(s_canvas, s_buf, status_bar_system_data(local, battery_percent));
     invalidate_rect(0, 0, W - 1, STATUS_H + 2);
 }
 

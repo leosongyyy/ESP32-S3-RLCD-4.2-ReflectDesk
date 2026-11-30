@@ -18,6 +18,10 @@ constexpr uint32_t kShortBreakSec = 5 * 60;
 constexpr uint32_t kLongBreakSec = 15 * 60;
 constexpr int kFocusPerRound = 4;
 constexpr int64_t kUsPerSec = 1000000;
+// 阶段到点后多久内还算「准时完成」。页面可见时 tick 每 ~1s 跑一次，
+// 正常迟到不会超过 1.5s；超过这个量级说明是离开页面期间走完的，
+// 只推进阶段、不补放提醒音。
+constexpr int64_t kPhaseChimeMaxLatenessUs = 5 * kUsPerSec;
 
 struct ClassicState {
     ClassicPhase phase;
@@ -277,8 +281,10 @@ uint32_t classic_tick(int64_t now_us, time_t now_s)
     }
 
     bool phase_completed = false;
+    int64_t phase_lateness_us = 0;
     int log_round = -1;
     if (s_state.run_state == ClassicRunState::kRunning && now_us >= s_state.deadline_us) {
+        phase_lateness_us = now_us - s_state.deadline_us;
         advance_phase_locked(now_us, &log_round);
         phase_completed = true;
         need_save = true;
@@ -303,6 +309,14 @@ uint32_t classic_tick(int64_t now_us, time_t now_s)
         events |= kClassicEvProgress;
     }
     s_last_reported_remaining_sec = after.remaining_sec;
+    if (phase_completed && phase_lateness_us <= kPhaseChimeMaxLatenessUs) {
+        // 提醒音由上层放：临界区里不能碰 codec，这里只报事件。
+        // 迟到的阶段（离开页面期间走完的）只推进不响，否则用户一回到
+        // 番茄钟页就被三声提示音砸一下，像是刚完成的一样。
+        events |= kClassicEvPhaseSwitch;
+    } else if (phase_completed) {
+        ESP_LOGI(TAG, "phase advanced while page hidden, chime suppressed");
+    }
     if (snapshot_changed(before, after)) {
         if (before.today_count != after.today_count) events |= kClassicEvToday;
         if (before.phase != after.phase || before.run_state != after.run_state) events |= kClassicEvMode;

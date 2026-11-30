@@ -18,11 +18,34 @@ struct BookGlyph {
     const uint8_t *bits;
 };
 
-// 从 /sdcard/font/fusion_pixel_12.bin 载入字库（幂等）。
+// 从 NVS 记住的字库文件（默认 /sdcard/font/fusion_pixel_12.bin）载入（幂等）。
 // TF 卡没挂载、文件不存在、magic 不对都会返回 false，调用方走内置字体。
 bool book_font_load(void);
+// 按文件名载入 /sdcard/font/ 下的 FPX1 字库（不改变 NVS 记忆）。
+bool book_font_load_named(const char *filename);
 void book_font_unload(void);
 bool book_font_ready(void);
+
+// 切换「当前字库」：写进 NVS（reading/font）并卸载现有字形，
+// 之后 book_font_load() 会载入新文件。同名时什么也不做直接返回 true。
+bool book_font_set_active(const char *filename);
+// 当前字库文件名（只含文件名，不含目录）。
+bool book_font_active_name(char *buf, int cap);
+
+// 字库自带 ASCII（0x20-0x7E）字形时为 true；此时排版与渲染都应优先用字库
+// 自己的 ASCII，保证换字号后中英文大小一致。默认字库没有 ASCII。
+bool book_font_has_ascii(void);
+// 字库字号（px），未就绪返回 0。
+int book_font_px(void);
+
+// ---------- UI 固定字库（永远是 fusion_pixel_12.bin，不随阅读字体切换） ----------
+// 面板、标题、书架等界面文字用这套；首次调用时自动加载，卡上没有则返回
+// false（调用方回退内置 16px 字库）。
+bool book_font_ui_ready(void);
+// 取 UI 字库的非 ASCII 字形；未就绪或没有该字返回 nullptr。
+const BookGlyph *book_font_ui_glyph(uint32_t cp);
+int book_font_ui_full_w(void);
+int book_font_ui_ascent(void);
 
 // 取非 ASCII 字形；字库未就绪或没有该字返回 nullptr。
 // 返回的是模块内静态对象，只能立即使用，不要长期保存指针。

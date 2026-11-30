@@ -5,6 +5,7 @@
 #include "app_metadata.h"
 #include "app_tick_time.h"
 #include "network_diagnostics_state.h"
+#include "file_service.h"
 #include "network_task_guards.h"
 #include "setup_portal_control.h"
 #include "setup_portal_control_internal.h"
@@ -49,12 +50,16 @@ SetupPortalStartResult service_setup_portal_start_request()
     if (!setup_portal_start_requested()) {
         return SetupPortalStartResult::kNoRequest;
     }
+    // 配网门户独占 80 端口与射频通道，文件服务必须先让位。
+    stop_file_service_if_active();
     if (!start_wifi_radio(true)) {
         ESP_LOGW(TAG, "%s", kSetupPortalStartFailedLog);
         return SetupPortalStartResult::kRetryPending;
     }
     app_event_group_clear_bits(kSetupPortalStartBit);
-    settings_page_clear();
+    // 配网现在是叠在当前页面上的弹窗，不再抢占整屏。设置页必须留着，
+    // 否则用户上一秒还在设置里点「WiFi 配网」，下一秒背景就变成天气钟。
+    // 网络检测 / 关于本机这两个页面不是配网入口，仍然让位。
     network_diag_page_clear();
     info_page_clear();
     notify_ui_task();

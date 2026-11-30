@@ -27,6 +27,7 @@
 #include "network_sync_schedule.h"
 #include "network_sync_wait.h"
 #include "network_task_guards.h"
+#include "file_service.h"
 #include "sensor_time.h"
 #include "setup_portal_control.h"
 #include "startup_state.h"
@@ -603,6 +604,11 @@ void network_sync_task(void *)
             continue;
         }
         sync_runtime.setup_portal_stop_retry_failures = 0;
+        // 文件服务的停止请求：httpd_stop 失败要重试，不能漏。
+        if (!service_file_service_stop_request()) {
+            wait_for_network_sync_event(kNetworkShortRetryWaitMs);
+            continue;
+        }
         NetworkSyncRequestSnapshot requests = snapshot_network_sync_requests();
         const NetworkSyncAvailability runtime =
             capture_network_runtime_availability();
@@ -627,7 +633,15 @@ void network_sync_task(void *)
             continue;
         }
         sync_runtime.setup_portal_start_retry_failures = 0;
+        // 文件服务启动：没连上 WiFi 时先拉射频，下一轮循环再查 IP。
+        if (service_file_service_start_request() ==
+            FileServiceStartResult::kRetryPending) {
+            wait_for_network_sync_event(kNetworkShortRetryWaitMs);
+            continue;
+        }
         if (runtime.offline_mode) {
+            // 离线模式下文件服务没有存在的意义（STA 无网络），顺手停掉。
+            stop_file_service_if_active();
             clear_network_boot_refreshes(&sync_runtime.boot_refresh);
             finish_offline_network_requests(requests);
             wait_for_network_runtime_or_wifi_stop_retry(

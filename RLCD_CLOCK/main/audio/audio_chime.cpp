@@ -26,6 +26,8 @@
 #define HOURLY_CHIME_PLAYED_LOG_FORMAT "hourly chime played sound=%d volume=%d"
 #define HOURLY_CHIME_SKIPPED_LOG_FORMAT "hourly chime skipped sound=%d"
 #define SETUP_PROMPT_RETRY_LOG_FORMAT "setup prompt retry %d/%d"
+#define POMODORO_PHASE_CHIME_SKIPPED_LOG_FORMAT "pomodoro phase chime skipped sound=%d"
+#define POMODORO_PHASE_CHIME_PLAYED_LOG_FORMAT "pomodoro phase chime played sound=%d repeats=%d"
 
 namespace {
 std::atomic<bool> s_setup_prompt_pending{false};
@@ -39,6 +41,9 @@ constexpr int kSettingsChimeRetryAttempts = 8;
 constexpr uint32_t kSettingsChimeRetryDelayMs = 180;
 constexpr TickType_t kSettingsChimeRetryDelay = pdMS_TO_TICKS(kSettingsChimeRetryDelayMs);
 constexpr int kSetupPromptPlaybackAttempts = 4;
+// 抢播放门前等后台音乐收尾的上限。播放会话在暂停态每 30ms 轮一次命令，
+// 正常几十毫秒就能交还 codec，800ms 只是给卡住的极端情况兜底。
+constexpr uint32_t kBackgroundYieldTimeoutMs = 800;
 constexpr uint32_t kSetupPromptDmaSettleMs = 350;
 constexpr uint32_t kSetupPromptRetryDelayMs = 750;
 constexpr TickType_t kSetupPromptDmaSettleDelay = pdMS_TO_TICKS(kSetupPromptDmaSettleMs);
@@ -47,6 +52,7 @@ constexpr const char *kDefaultAudioTaskName = "audio_play";
 constexpr const char *kHourlyChimeTaskName = "hourly_chime";
 constexpr const char *kSetupPromptTaskName = "setup_prompt";
 constexpr const char *kSettingsChimeRetryTaskName = "settings_chime";
+constexpr const char *kPomodoroPhaseChimeTaskName = "pomodoro_chime";
 constexpr const char *kDefaultAudioLogName = "audio playback";
 constexpr const char *kHourlyChimeLogName = "hourly chime";
 constexpr const char *kSetupPromptLogName = "setup prompt";
@@ -55,6 +61,9 @@ constexpr const char *kSetupPromptPlayedLog = "setup prompt played";
 constexpr const char *kSetupPromptSkippedLog = "setup prompt skipped";
 constexpr const char *kSetupPromptPendingLog = "setup prompt pending";
 constexpr const char *kSettingsChimeRetryTaskCreateFailedLog = "failed to create settings chime retry task";
+constexpr const char *kPomodoroPhaseChimeTaskCreateFailedLog = "failed to create pomodoro phase chime task";
+// 阶段切换提醒响三声：一声容易被当成误触，两声像没播完。
+constexpr int kPomodoroPhaseChimeRepeats = 3;
 constexpr const char *kHourlyChimeRadioSetupSkippedLog = "hourly chime skipped while radio or setup is active";
 
 static_assert(kAudioPlaybackTaskPriority > tskIDLE_PRIORITY,
@@ -65,6 +74,8 @@ static_assert(kAudioTaskCore >= 0 && kAudioTaskCore < portNUM_PROCESSORS,
               "audio task core must exist on the target");
 static_assert(kSettingsChimeRetryAttempts > 0,
               "settings chime retry attempts must be positive");
+static_assert(kPomodoroPhaseChimeRepeats > 1,
+              "pomodoro phase chime must repeat more than once");
 static_assert(kSettingsChimeRetryDelay > 0,
               "settings chime retry delay must be positive");
 static_assert(kSetupPromptPlaybackAttempts > 1,
@@ -220,7 +231,13 @@ bool play_chime_sound_repeated_blocking(int source_slot,
                                         int repeat_count,
                                         AudioStopRequestedCallback stop_requested)
 {
-    if (repeat_count <= 0 || !audio_try_mark_playing()) {
+    if (repeat_count <= 0) {
+        return false;
+    }
+    // 后台音乐可能正占着播放门和 CodecPort：先请它收尾让位。
+    // 不让位就会返回 false，闹钟和番茄完成音等于被静音。
+    (void)audio_yield_background_playback(kBackgroundYieldTimeoutMs);
+    if (!audio_try_mark_playing()) {
         return false;
     }
     CodecPort *codec = audio_prepare_codec_for_playback();
@@ -268,12 +285,40 @@ void settings_confirmation_chime_task(void *)
     s_settings_chime_retry_gate.release();
     vTaskDelete(nullptr);
 }
+
+// 番茄钟阶段切换：三声连响。连响必须整段占住播放门，
+// 所以不进「抢不到就重试单声」那条路，而是在任务里直接调重复播放。
+void run_pomodoro_phase_chime()
+{
+    if (asynchronous_chime_blocked_by_system()) {
+        return;
+    }
+    const int sound_index = chime_runtime_sound_index();
+    if (play_chime_sound_repeated_blocking(sound_index,
+                                           kPomodoroPhaseChimeRepeats,
+                                           nullptr)) {
+        ESP_LOGI(TAG, POMODORO_PHASE_CHIME_PLAYED_LOG_FORMAT, sound_index,
+                 kPomodoroPhaseChimeRepeats);
+    } else {
+        ESP_LOGW(TAG, POMODORO_PHASE_CHIME_SKIPPED_LOG_FORMAT, sound_index);
+    }
+}
+
+void pomodoro_phase_chime_task(void *)
+{
+    run_pomodoro_phase_chime();
+    vTaskDelete(nullptr);
+}
 } // namespace
 
 bool start_chime_playback(int source_slot)
 {
-    if (asynchronous_chime_blocked_by_system() ||
-        !audio_try_mark_playing()) {
+    if (asynchronous_chime_blocked_by_system()) {
+        return false;
+    }
+    // 先请后台音乐让位，再抢播放门；顺序反了会直接返回 false（整点静音）。
+    (void)audio_yield_background_playback(kBackgroundYieldTimeoutMs);
+    if (!audio_try_mark_playing()) {
         return false;
     }
     if (!create_audio_task(hourly_chime_task,
@@ -330,6 +375,23 @@ void request_settings_confirmation_chime()
         return;
     }
     create_settings_chime_retry_task();
+}
+
+void request_pomodoro_phase_chime()
+{
+    if (asynchronous_chime_blocked_by_system()) {
+        return;
+    }
+    // 三声连响整段占播放门，抢不到就直接放弃：等它反而会把 UI 卡住，
+    // 而番茄钟下一阶段还会再提醒一次。
+    if (!create_audio_task(pomodoro_phase_chime_task,
+                           kPomodoroPhaseChimeTaskName,
+                           kAudioPlaybackTaskStack,
+                           kAudioPlaybackTaskPriority,
+                           nullptr,
+                           kPomodoroPhaseChimeTaskName)) {
+        ESP_LOGW(TAG, "%s", kPomodoroPhaseChimeTaskCreateFailedLog);
+    }
 }
 
 void play_hourly_chime(int hour, bool enforce_quiet_hours)

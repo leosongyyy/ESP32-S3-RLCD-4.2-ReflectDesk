@@ -51,13 +51,19 @@ constexpr const char *kPortalStatusUri = "/status";
 constexpr const char *kPortalFaviconUri = "/favicon.ico";
 constexpr const char *kPortalAppleTouchIconUri = "/apple-touch-icon.png";
 constexpr const char *kPortalAppleTouchIconPrecomposedUri = "/apple-touch-icon-precomposed.png";
-constexpr const char *kPortalWildcardUri = "/*";
+
+// 门户重定向不再用 "/*" 通配路由。ESP-IDF 注册新 URI 时会拿已注册的 uri_match_fn
+// 去匹配（httpd_uri.c: "This will also catch cases when a registered URI wildcard
+// pattern already accounts for the new URI being registered"），一条 "/*" 会让其后
+// 所有具体路由（尤其是 ROM 上传的三条）全部被判成 ESP_ERR_HTTPD_HANDLER_EXISTS。
+// 现在改用 404 错误处理函数兜底，未匹配的请求照样 302 回配网页。
+constexpr int kSetupHttpMaxUriHandlers = 12;
 
 esp_err_t save_post_handler(httpd_req_t *req);
 esp_err_t save_get_handler(httpd_req_t *req);
 esp_err_t portal_status_get_handler(httpd_req_t *req);
 esp_err_t empty_asset_handler(httpd_req_t *req);
-esp_err_t captive_portal_handler(httpd_req_t *req);
+esp_err_t captive_portal_err_handler(httpd_req_t *req, httpd_err_code_t error);
 
 struct PortalHttpRoute {
     const char *uri;
@@ -73,7 +79,6 @@ constexpr PortalHttpRoute kPortalHttpRoutes[] = {
     {kPortalFaviconUri, HTTP_GET, empty_asset_handler},
     {kPortalAppleTouchIconUri, HTTP_GET, empty_asset_handler},
     {kPortalAppleTouchIconPrecomposedUri, HTTP_GET, empty_asset_handler},
-    {kPortalWildcardUri, HTTP_GET, captive_portal_handler},
 };
 
 constexpr bool portal_http_routes_valid()
@@ -96,6 +101,11 @@ static_assert(kPortalRequestBufferSize > kPortalSubmitSsidFieldSize,
               "portal request buffer must exceed submitted SSID field size");
 static_assert(sizeof(s_portal_request_buffer) == kPortalRequestBufferSize,
               "portal request workspace must match request buffer capacity");
+static_assert(kSetupHttpMaxUriHandlers > 0,
+              "setup HTTP server needs room for portal routes");
+static_assert(array_count(kPortalHttpRoutes) + 4 <= kSetupHttpMaxUriHandlers,
+              "portal routes must leave room for the three ROM routes and the "
+              "404 fallback");
 static_assert(kPortalResponseSettleMs > 0,
               "portal response settle delay must be positive");
 static_assert(array_count(kPortalHttpRoutes) > 0, "portal HTTP route table must not be empty");
@@ -105,6 +115,7 @@ static_assert(portal_http_routes_valid(), "portal HTTP routes must have URI and 
 #define PORTAL_HTTP_SERVER_START_FAILED_FORMAT "http server start failed: %s"
 #define PORTAL_HTTP_SERVER_STOP_FAILED_FORMAT "http server stop failed: %s"
 #define PORTAL_HTTP_URI_REGISTER_FAILED_FORMAT "http uri register failed: %s"
+#define PORTAL_ROM_ROUTES_DEGRADED_FORMAT "rom routes unavailable, setup portal kept: %s"
 #define PORTAL_POST_BODY_TRUNCATED_FORMAT "setup POST body truncated content_len=%u buffer=%u"
 #define PORTAL_POST_BODY_RECEIVE_FAILED_FORMAT "setup POST body receive failed ret=%d received=%d expected=%u"
 #define PORTAL_PROVISIONING_SYNC_EVENT_UNAVAILABLE_LOG "setup save skipped initial sync request: app events unavailable"
@@ -319,8 +330,13 @@ esp_err_t empty_asset_handler(httpd_req_t *req)
     return send_portal_empty_status(req, kPortalHttpStatusNoContent);
 }
 
-esp_err_t captive_portal_handler(httpd_req_t *req)
+esp_err_t captive_portal_err_handler(httpd_req_t *req, httpd_err_code_t error)
 {
+    (void)error;
+    // 各家手机的门户探测地址（/generate_204、/hotspot-detect.html 等）都会
+    // 落到这里，302 回配网页。打一行日志便于确认手机确实连上来过。
+    ESP_LOGI(TAG, "portal fallback %s -> redirect",
+             req && req->uri ? req->uri : "-");
     return redirect_to_setup_portal(req);
 }
 } // namespace
@@ -348,7 +364,10 @@ bool start_http_server()
     // Scope the official ESP-IDF 1024-byte default to this temporary server.
     config.max_req_hdr_len = kSetupHttpMaxRequestHeaderLength;
     config.lru_purge_enable = true;
-    config.uri_match_fn = httpd_uri_match_wildcard;
+    // 默认只有 8 个 URI 槽位，配网页 7 条 + ROM 3 条会溢出；槽位用完时
+    // httpd_register_uri_handler 的失败会连带把整个配网停掉。
+    config.max_uri_handlers = kSetupHttpMaxUriHandlers;
+    // uri_match_fn 保持默认的精确匹配，不设通配，理由见路由表上方注释。
     esp_err_t err = httpd_start(&s_http_server, &config);
     if (err != ESP_OK) {
         s_http_server = nullptr;
@@ -366,8 +385,10 @@ bool start_http_server()
         err = register_http_handler(s_http_server, route.uri, route.method, route.handler);
     }
     if (err == ESP_OK) {
-        // 游戏 ROM 的列表/上传/删除路由（raw body，不做 multipart）。
-        err = rom_upload_register_routes(s_http_server);
+        // 未匹配的请求（各家门户探测地址）统一 302 回配网页。
+        err = httpd_register_err_handler(s_http_server,
+                                         HTTPD_404_NOT_FOUND,
+                                         captive_portal_err_handler);
     }
     if (err != ESP_OK) {
         ESP_LOGW(TAG, PORTAL_HTTP_URI_REGISTER_FAILED_FORMAT, esp_err_to_name(err));
@@ -377,6 +398,12 @@ bool start_http_server()
             (void)request_setup_portal_stop();
         }
         return false;
+    }
+    // 游戏 ROM 的列表/上传/删除路由（raw body，不做 multipart）。属于附属功能，
+    // 注册失败只降级，绝不能把已经起来的配网热点一起停掉。
+    const esp_err_t rom_err = rom_upload_register_routes(s_http_server);
+    if (rom_err != ESP_OK) {
+        ESP_LOGW(TAG, PORTAL_ROM_ROUTES_DEGRADED_FORMAT, esp_err_to_name(rom_err));
     }
     s_http_routes_ready = true;
     if (!start_captive_dns_server()) {

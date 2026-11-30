@@ -12,6 +12,7 @@ enum class MainMenuAction {
     kSettings,      // 设置辅助页
     kPomodoro,      // 番茄钟页
     kBookshelf,     // 阅读模块（书库页）
+    kMusic,         // 音乐页（静态展示）
 };
 
 void build_main_menu_ui();

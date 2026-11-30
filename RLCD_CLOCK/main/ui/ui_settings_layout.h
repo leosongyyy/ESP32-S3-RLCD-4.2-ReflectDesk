@@ -1,68 +1,50 @@
-// 统一定义固件设置页与 SDL 预览共用的固定布局坐标。
+// 设置页版式常量，与 tests/settings_preview.py 一一对应（400x300 1bit）。
+//
+//   状态栏 0..33 → 题头 40 → 内容区 56..266（左标签列 + 右卡片列）→ 操作栏 282..299
+//
+// 左列 3 个标签铺满内容区高度，右列是「当前组完整卡片 + 下一组卡片露头」。
 #pragma once
-
-#include <stddef.h>
 
 namespace ui_settings_layout {
 
-struct GridCell {
-    int x;
-    int y;
-};
+inline constexpr int kStatusHeight = 34;   // 状态栏 32 + 2px 分隔线
 
-inline constexpr int kSettingsPrimaryX = 12;
-inline constexpr int kSettingsPrimaryW = 112;
-inline constexpr int kSettingsSecondaryX = 150;
-inline constexpr int kSettingsSecondaryW = 228;
-inline constexpr int kSettingsSecondaryH = 30;
-inline constexpr int kSettingsSwitchDotX = 362;
-inline constexpr int kSettingsSwitchDotYOffset = 8;
-inline constexpr int kSettingsSwitchDotSize = 12;
-inline constexpr int kSettingsListRowY[] = {66, 105, 144, 183, 222, 222, 222, 222};
-inline constexpr int kSettingsGridRowY[] = {66, 105, 144, 183};
-inline constexpr size_t kSettingsListRowCount =
-    sizeof(kSettingsListRowY) / sizeof(kSettingsListRowY[0]);
-inline constexpr size_t kSettingsGridRowCount =
-    sizeof(kSettingsGridRowY) / sizeof(kSettingsGridRowY[0]);
-inline constexpr int kSettingsGridColumns = 2;
-inline constexpr int kSettingsGridLeftX = 150;
-inline constexpr int kSettingsGridRightX = 267;
-inline constexpr int kSettingsGridColW = 111;
-inline constexpr int kSettingsGridSwitchTextXOffset = 83;
-inline constexpr int kSettingsGridSwitchTextYOffset = 7;
-inline constexpr int kSettingsGridSwitchDotXOffset = 93;
-inline constexpr int kSettingsGridSwitchDotYOffset = 9;
-inline constexpr int kSettingsGridLabelPadding = 4;
-inline constexpr int kSettingsGridSwitchLabelLeftPadding = 0;
-inline constexpr int kSettingsGridSwitchLabelRightPadding = 22;
-inline constexpr int kSettingsGridSwitchLabelDotGap = 4;
-inline constexpr int kSettingsSystemLongItemY = 144;
-inline constexpr int kSettingsDisplayLongItemY = 183;
+inline constexpr int kHeaderTop = 40;
+inline constexpr int kHeaderIconX = 8;
+inline constexpr int kHeaderIconY = 36;    // 18px 图标按 12px 字墨迹中心对齐
+inline constexpr int kHeaderIconSize = 18;
+inline constexpr int kHeaderTextX = 32;
+inline constexpr int kHeaderPageTop = 44;
 
-static_assert(kSettingsGridSwitchLabelRightPadding >=
-                  kSettingsGridColW - kSettingsGridSwitchDotXOffset +
-                      kSettingsGridSwitchLabelDotGap,
-              "switch labels must reserve a separate region for the status dot");
+inline constexpr int kTabX0 = 8;
+inline constexpr int kTabX1 = 130;
+inline constexpr int kTabCount = 3;
+inline constexpr int kTabHeight = 70;      // 3 × 70 = 210，正好铺满 56..266
+inline constexpr int kTabIconX = 16;
+inline constexpr int kTabIconSize = 26;
 
-inline constexpr int kSettingsGridCapacity =
-    static_cast<int>(kSettingsGridRowCount) * kSettingsGridColumns;
+inline constexpr int kCardX0 = 136;
+inline constexpr int kCardX1 = 392;
+inline constexpr int kCardTitleHeight = 20;
+inline constexpr int kCardRowHeight = 24;
+inline constexpr int kCardFootHeight = 18;
 
-constexpr bool settings_grid_index_valid(int index)
-{
-    return index >= 0 && index < kSettingsGridCapacity;
-}
+inline constexpr int kContentTop = 56;
+inline constexpr int kContentBottom = 266;
 
-constexpr GridCell settings_grid_cell(int index)
-{
-    if (!settings_grid_index_valid(index)) {
-        return {-1, -1};
-    }
-    const int column = index % kSettingsGridColumns;
-    const int row = index / kSettingsGridColumns;
-    return {
-        column == 0 ? kSettingsGridLeftX : kSettingsGridRightX,
-        kSettingsGridRowY[row],
-    };
-}
+inline constexpr int kRowIconX = kCardX0 + 6;
+inline constexpr int kRowIconYOffset = 3;
+inline constexpr int kRowIconSize = 18;
+inline constexpr int kRowTextX = kCardX0 + 30;
+inline constexpr int kRowTextTopOffset = 6;
+inline constexpr int kRowEnZhGap = 5;
+inline constexpr int kRowValueRight = kCardX1 - 25;   // 有箭头时值右端
+inline constexpr int kRowControlRight = kCardX1 - 8;
+
+inline constexpr int kBarY = 282;
+inline constexpr int kBarTextTop = 288;
+
+// 右列「下一组」露头时最多露两行，再多会顶出内容区。
+inline constexpr int kPeekMaxRows = 2;
 
 } // namespace ui_settings_layout

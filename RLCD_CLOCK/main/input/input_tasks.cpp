@@ -15,11 +15,15 @@
 #include "pomodoro_services.h"
 #include "pomodoro/pomodoro_classic.h"
 #include "runtime_health.h"
+#include "setup_portal_control.h"
+#include "file_service.h"
 #include "task_notification_target.h"
 #include "ui_game.h"
 #include "ui_game_bind.h"
 #include "ui_info_page_state.h"
 #include "ui_main_menu.h"
+#include "ui_music.h"
+#include "music/music_player.h"
 #include "ui_pomodoro.h"
 #include "ui_reading.h"
 #include "ui_settings_activity_state.h"
@@ -61,7 +65,10 @@ namespace {
 constexpr int kButtonDebounceMs = 18;
 constexpr int kButtonLongPressMs = 1200;
 constexpr int kButtonBusyFeedbackMs = 2000;
-constexpr int kGamepadExitHoldMs = 2000;
+// 退出阈值。1.5 秒是「不会误触」和「按着不烦」的折中：比暂停的 600ms
+// 明显长一档，手抖不会把暂停按成退出；比全局长按（1200ms）长，仍满足
+// 下面 static_assert 的约束。
+constexpr int kGamepadExitHoldMs = 1500;
 constexpr int kGamepadPollMs = 8;
 // ROM 列表页的手柄轮询周期。这一页 idle 时 UI 走的是墨水屏的低刷节奏
 // （几百毫秒一跳），照那个频率扫手柄会有明显的迟滞感，所以另开一个档。
@@ -84,8 +91,18 @@ constexpr int kBootDoubleClickMs = 300;
 // （300ms），否则双击的第二下还没落下就被判成长按；又短于全局长按
 // （1200ms），因为这里按住不放等 1.2 秒太难受，800ms 已经很清楚。
 constexpr int kReadingBookmarkHoldMs = 800;
+// 音乐页「按住 B = 停播并退出」的门槛。短按 B 只收页面、音乐转后台，
+// 停播就得给一个更重的手势；800ms 与阅读书签长按同一档，手感一致。
+constexpr int kMusicStopHoldMs = 800;
+// 「候选单击」最多存活这么久。pending 是各页面分支里的静态变量，用户按下
+// 物理键后不等结算就用手柄 / 双键同按离开本页，这个值会一直挂着，下次进页
+// 第一轮就被当成「刚刚单击」，凭空执行一次动作。超过这个时限的候选一律静默
+// 丢弃：正常单击一定在松手后 300ms 内结算，2 秒余量足够分清「本页的单击」
+// 和「上一页的残留」。
+constexpr int kUiPendingMaxAgeMs = 2000;
+constexpr TickType_t kUiPendingMaxAgeTicks = pdMS_TO_TICKS(kUiPendingMaxAgeMs);
 // 按住多久算「长按 = 带上 START/SELECT」。
-// 250ms 足够躲开抖动（kButtonDebounceMs=18）又远小于退出阈值（2000ms），
+// 250ms 足够躲开抖动（kButtonDebounceMs=18）又远小于退出阈值（1500ms），
 // 中间这段用户可以正常做出「按住 A 连跳」「按住 B 加速」这类 GB 常见操作。
 constexpr int kGamepadModifierHoldMs = 250;
 // 双键同时按住多久算「暂停/继续」。见 poll_gamepad_while_running() 的说明：
@@ -104,6 +121,7 @@ constexpr TickType_t kGamepadRepeatFirstTicks = pdMS_TO_TICKS(kGamepadRepeatFirs
 constexpr TickType_t kGamepadRepeatNextTicks = pdMS_TO_TICKS(kGamepadRepeatNextMs);
 constexpr TickType_t kBootDoubleClickTicks = pdMS_TO_TICKS(kBootDoubleClickMs);
 constexpr TickType_t kReadingBookmarkHoldTicks = pdMS_TO_TICKS(kReadingBookmarkHoldMs);
+constexpr TickType_t kMusicStopHoldTicks = pdMS_TO_TICKS(kMusicStopHoldMs);
 constexpr const char *kSettingsBusyFeedbackText = "请等待操作完成";
 TaskNotificationTarget s_button_task_target;
 
@@ -127,6 +145,9 @@ void return_to_main_menu()
     }
     if (reading_shown()) {
         reading_hide();
+    }
+    if (music_shown()) {
+        music_hide();
     }
     if (game_bind_page_active()) {
         game_bind_page_close();
@@ -161,6 +182,9 @@ bool activate_main_menu_selection(TickType_t now)
         pomodoro_show();
     } else if (action == MainMenuAction::kBookshelf) {
         reading_show();
+    } else if (action == MainMenuAction::kMusic) {
+        music_prepare_playlist();
+        music_show();
     } else {
         return false;  // kNone，空模块
     }
@@ -227,6 +251,13 @@ static_assert(kBootDoubleClickTicks > 0,
 static_assert(kReadingBookmarkHoldMs > kBootDoubleClickMs &&
                   kReadingBookmarkHoldMs <= kButtonLongPressMs,
               "reading bookmark hold must sit after double-click window");
+// 音乐页长按停播同样要晚于双击窗口，又得短于全局长按，
+// 否则「按住 B」会被先当成松手后的短按处理掉，长按永远做不出来。
+static_assert(kMusicStopHoldMs > kBootDoubleClickMs &&
+                  kMusicStopHoldMs <= kButtonLongPressMs,
+              "music stop hold must sit after double-click window");
+static_assert(kMusicStopHoldTicks > 0,
+              "music stop hold must survive tick quantisation");
 
 // 运行期按键语义（只有两个物理键，靠「按住时长」把 8 个 GB 按键压出来）：
 //   BOOT 短按            = A
@@ -234,7 +265,7 @@ static_assert(kReadingBookmarkHoldMs > kBootDoubleClickMs &&
 //   KEY  短按            = B
 //   KEY  按住 ≥250ms     = B + SELECT
 //   双键同按 ≥600ms      = 暂停 / 继续
-//   双键同按 ≥2000ms     = 退出并保存 .sav
+//   双键同按 ≥1500ms     = 退出并保存 .sav
 //
 // 为什么暂停挂在「双键 600ms」而不是 team-lead 最初说的「KEY 短按」：
 // 短按 KEY 已经是 B。B 是高频键（马里奥按住跑、宝可梦取消），把它挪去暂停，
@@ -777,7 +808,8 @@ bool poll_gamepad_global_nav(TickType_t now)
             if (in_settings) {
                 handle_settings_key_short();
             } else if (active_work_page_load() == kWorkPageWeatherClock &&
-                       !setup_portal_active_load() && !battery_low_mode_load()) {
+                       !setup_portal_active_load() &&
+                       !file_service_engaged_load() && !battery_low_mode_load()) {
                 // 天气时钟短按左右 = 在「时间与日历 / 天气时钟」两个子页之间切换；
                 // 长按左右仍然切工作页，保留原来的全局导航能力。
                 time_calendar_toggle_page();
@@ -973,15 +1005,21 @@ void handle_main_menu_buttons(bool boot_pressed, bool key_pressed, TickType_t no
 
     // 双击窗口过去还没等到第二击 —— 单击结算。
     // 按住期间不结算，避免「短按后又按下变长按」先移再误触。
+    // 超过 kUiPendingMaxAge 的候选直接丢掉：按下 BOOT 后不等结算就用游戏手柄
+    // A 进了模块，pending 会挂到下次回主页，结算成一次莫名其妙的右移。
     if (boot_pending_since != 0 && !boot_pressed &&
         (TickType_t)(now - boot_pending_since) > kBootDoubleClickTicks) {
+        const bool fresh = (TickType_t)(now - boot_pending_since) <=
+                           kUiPendingMaxAgeTicks;
         boot_pending_since = 0;
-        main_menu_step(1);   // BOOT 单击右移
+        if (fresh) main_menu_step(1);   // BOOT 单击右移
     }
     if (key_pending_since != 0 && !key_pressed &&
         (TickType_t)(now - key_pending_since) > kBootDoubleClickTicks) {
+        const bool fresh = (TickType_t)(now - key_pending_since) <=
+                           kUiPendingMaxAgeTicks;
         key_pending_since = 0;
-        main_menu_step(-1);  // KEY 单击左移
+        if (fresh) main_menu_step(-1);  // KEY 单击左移
     }
 
     // 手柄方向键：边沿触发一次，4 方向。
@@ -1276,6 +1314,129 @@ void button_task(void *)
             continue;
         }
 
+        // 音乐页：独吞这一轮输入。
+        // 手柄 A=播放/暂停、左右=上一曲/下一曲、上下=音量、START=循环、SELECT=随机、B=返回；
+        // 物理 BOOT 单击=播放/暂停、双击=下一曲，KEY 单击=返回主页。
+        // BOOT 的两个动作把「不接手柄也能听歌」这条兜住了：以前面板上两个键
+        // 只做返回，没手柄时进音乐模块只能干看。
+        // 退出页面**不停播**：播放中的歌转入后台继续放，主菜单音乐卡显示
+        // NOW PLAYING；暂停超过 5 分钟或歌单放完时由播放器自己释放音频资源。
+        // 停播仍只挂在手柄 B 长按上——面板没有第三个键，硬塞会把单击的语义拆乱。
+        if (music_shown()) {
+            bool acted = false;
+
+            // 手柄按键用边沿触发（pad_button 是当前电平）
+            static bool a_was = false, b_was = false;
+            static bool left_was = false, right_was = false;
+            static bool up_was = false, down_was = false;
+            static bool start_was = false, select_was = false;
+
+            const bool pad_a = pad_button(GB_BTN_A);
+            const bool pad_b = pad_button(GB_BTN_B);
+            const bool pad_l = pad_button(GB_BTN_LEFT);
+            const bool pad_r = pad_button(GB_BTN_RIGHT);
+            const bool pad_u = pad_button(GB_BTN_UP);
+            const bool pad_d = pad_button(GB_BTN_DOWN);
+            const bool pad_start = pad_button(GB_BTN_START);
+            const bool pad_sel = pad_button(GB_BTN_SELECT);
+
+            if (pad_a && !a_was) { music_player_command(MUSIC_CMD_TOGGLE_PLAY); acted = true; }
+            if (pad_l && !left_was) { music_player_command(MUSIC_CMD_PREV); acted = true; }
+            if (pad_r && !right_was) { music_player_command(MUSIC_CMD_NEXT); acted = true; }
+            if (pad_u && !up_was) { music_player_command(MUSIC_CMD_VOL_UP); acted = true; }
+            if (pad_d && !down_was) { music_player_command(MUSIC_CMD_VOL_DOWN); acted = true; }
+            if (pad_start && !start_was) { music_player_command(MUSIC_CMD_LOOP); acted = true; }
+            if (pad_sel && !select_was) { music_player_command(MUSIC_CMD_SHUFFLE); acted = true; }
+
+            a_was = pad_a; left_was = pad_l; right_was = pad_r;
+            up_was = pad_u; down_was = pad_d;
+            start_was = pad_start; select_was = pad_sel;
+
+            const bool pad_back = pad_b && !b_was;      // B 按下边沿
+            const bool b_release = !pad_b && b_was;     // B 松开边沿
+            b_was = pad_b;
+
+            // 物理 BOOT：单击 = 播放/暂停，双击 = 下一曲。
+            // 单击要延迟到双击窗口结束才执行，否则双击会先误触发一次播放/暂停。
+            // 这里用音乐页独立的静态变量，与番茄钟 / 阅读页的同名逻辑互不干扰。
+            static bool boot_was = false, key_was = false;
+            static TickType_t mus_boot_pending = 0;
+            // 顺序是「先结算过期的单击，再处理新的按下」。反过来的话，万一
+            // 主循环被卡住超过一个双击窗口，新按下会把还没结算的 pending
+            // 直接覆盖掉，那一击就凭空消失了。
+            //
+            // 超过 kUiPendingMaxAge 就不结算，直接丢掉：pending 是
+            // 静态变量，用户按下 BOOT 后不等结算就用手柄 B / 双键同按离开本页，
+            // 这个值会一直挂着，下次进音乐页第一轮就被当成「刚刚单击」，
+            // 平白无故播（或停）一次。正常的单击一定在松手后 300ms 内结算，
+            // 留 2 秒余量足够区分「本页的单击」和「上一页的残留」。
+            if (mus_boot_pending != 0 &&
+                (TickType_t)(now - mus_boot_pending) > kBootDoubleClickTicks) {
+                const bool fresh = (TickType_t)(now - mus_boot_pending) <=
+                                   kUiPendingMaxAgeTicks;
+                mus_boot_pending = 0;
+                if (fresh) {
+                    music_player_command(MUSIC_CMD_TOGGLE_PLAY);
+                    ESP_LOGI(TAG, "music page: BOOT click, toggle play/pause");
+                    acted = true;
+                }
+            }
+            if (boot_pressed && !boot_was) {
+                if (mus_boot_pending != 0 &&
+                    (TickType_t)(now - mus_boot_pending) <= kBootDoubleClickTicks) {
+                    // 第二击落在窗口内：算双击，把排队中的单击吃掉。
+                    mus_boot_pending = 0;
+                    music_player_command(MUSIC_CMD_NEXT);
+                    ESP_LOGI(TAG, "music page: BOOT double-click, next track");
+                    acted = true;
+                } else {
+                    mus_boot_pending = now;   // 先当候选单击，等窗口确认
+                }
+            }
+            boot_was = boot_pressed;
+
+            // 物理 KEY：单击松手 = 回主页（不停播）。
+            const bool key_release = !key_pressed && key_was;
+            key_was = key_pressed;
+
+            // 手柄 B：短按 = 只收页面（音乐转后台继续放），
+            // 按住 ≥800ms = 停播、释放音频资源、回主页。
+            // 短按必须等松手才结算，否则按下那一帧就退出了，长按永远做不出来。
+            // b_hold_since 在 B 松开时清零，同时兼作「本页见过按下」的标记：
+            // 在别的页面松开 B 后重新进音乐页，不会凭空补出一次短按。
+            static TickType_t b_hold_since = 0;
+            static bool b_stop_fired = false;
+            if (pad_back) {
+                b_hold_since = now;
+                b_stop_fired = false;
+            }
+            if (pad_b && !b_stop_fired && b_hold_since != 0 &&
+                (TickType_t)(now - b_hold_since) >= kMusicStopHoldTicks) {
+                b_stop_fired = true;   // 按住期间只触发一次
+                music_player_command(MUSIC_CMD_STOP);
+                ESP_LOGI(TAG, "music page: B held %dms, stopping playback",
+                         kMusicStopHoldMs);
+                return_to_main_menu();
+                acted = true;
+            }
+
+            if (b_release && !b_stop_fired && b_hold_since != 0) {
+                // 短按：只收页面，不碰播放器，音乐转后台继续放。
+                return_to_main_menu();
+                acted = true;
+            }
+            if (!pad_b) b_hold_since = 0;
+
+            if (key_release) {
+                // 只收页面，不停播。
+                return_to_main_menu();
+                acted = true;
+            }
+            if (acted) notify_ui_task();
+            vTaskDelay(pdMS_TO_TICKS(kGamepadPollMs));
+            continue;
+        }
+
         // 番茄钟页：独吞这一轮输入。手柄 A=开始/暂停、上下左右=选 MODE、
         // B/LB+RB=回主页；物理 BOOT 单击=A、双击=从上到下循环切 MODE、KEY=B。
         if (pomodoro_shown()) {
@@ -1285,6 +1446,19 @@ void button_task(void *)
             // 一次开始/暂停。这里用番茄钟页独立的静态变量，不与游戏页的
             // boot_pending_since 共用（两条分支都提前 continue，互不干扰）。
             static TickType_t pom_boot_pending = 0;
+            // 顺序与音乐页一致：先结算过期的单击，再处理新的按下。这样上一页
+            // 残留的候选会在第一轮就被判超龄丢掉，不会占着位置让新按下变成
+            // 双击的第二击。
+            if (pom_boot_pending != 0 &&
+                (TickType_t)(now - pom_boot_pending) > kBootDoubleClickTicks) {
+                const bool fresh = (TickType_t)(now - pom_boot_pending) <=
+                                   kUiPendingMaxAgeTicks;
+                pom_boot_pending = 0;
+                if (fresh) {
+                    classic_toggle_start_pause();   // 单击 = 开始/暂停
+                    acted = true;
+                }
+            }
             if (boot_pressed && !boot_was) {
                 if (pom_boot_pending != 0 &&
                     (TickType_t)(now - pom_boot_pending) <= kBootDoubleClickTicks) {
@@ -1302,16 +1476,21 @@ void button_task(void *)
                 }
             }
             boot_was = boot_pressed;
-            // 双击窗口过去仍无第二击 → 单击，执行开始/暂停。
-            if (pom_boot_pending != 0 &&
-                (TickType_t)(now - pom_boot_pending) > kBootDoubleClickTicks) {
-                pom_boot_pending = 0;
-                classic_toggle_start_pause();
-                acted = true;
-            }
             // 物理 KEY：单击 = 返回主页；双击 = 重置番茄钟。
             // 单击延迟到双击窗口结束，避免双击先误触发返回主页。
             static TickType_t pom_key_pending = 0;
+            // KEY 的单击是「回主菜单」，跨页残留会直接把用户弹出去，比 BOOT
+            // 那一路更需要这条保护。
+            if (pom_key_pending != 0 &&
+                (TickType_t)(now - pom_key_pending) > kBootDoubleClickTicks) {
+                const bool fresh = (TickType_t)(now - pom_key_pending) <=
+                                   kUiPendingMaxAgeTicks;
+                pom_key_pending = 0;
+                if (fresh) {
+                    return_to_main_menu();
+                    acted = true;
+                }
+            }
             if (key_pressed && !key_was) {
                 if (pom_key_pending != 0 &&
                     (TickType_t)(now - pom_key_pending) <= kBootDoubleClickTicks) {
@@ -1325,12 +1504,6 @@ void button_task(void *)
                 }
             }
             key_was = key_pressed;
-            if (pom_key_pending != 0 &&
-                (TickType_t)(now - pom_key_pending) > kBootDoubleClickTicks) {
-                pom_key_pending = 0;
-                return_to_main_menu();
-                acted = true;
-            }
             if (acted) notify_ui_task();
             vTaskDelay(pdMS_TO_TICKS(kGamepadPollMs));
             continue;
@@ -1394,12 +1567,19 @@ void button_task(void *)
             }
 
             // 已松手、双击窗口也过了还没等到第二击 → 这一下是单击。
+            // 超过 kUiPendingMaxAge 的候选直接丢掉：在手库里按完 BOOT 不等结算
+            // 就用手柄 B 离开，pending 会挂在静态变量里，重进阅读第一轮就被当成
+            // 「刚刚单击」，凭空翻一页——正文里就是跳页，很难当成偶然。
             if (rd_boot_pending != 0 && !boot_pressed &&
                 (TickType_t)(now - rd_boot_pending) > kBootDoubleClickTicks) {
+                const bool fresh = (TickType_t)(now - rd_boot_pending) <=
+                                   kUiPendingMaxAgeTicks;
                 rd_boot_pending = 0;
-                if (reading_panel_shown()) reading_panel_close();
-                else reading_turn_page(1);
-                acted = true;
+                if (fresh) {
+                    if (reading_panel_shown()) reading_panel_close();
+                    else reading_turn_page(1);
+                    acted = true;
+                }
             }
 
             if (key_pressed && !key_was) {
@@ -1420,10 +1600,16 @@ void button_task(void *)
             }
             if (rd_key_pending != 0 &&
                 (TickType_t)(now - rd_key_pending) > kBootDoubleClickTicks) {
+                // 同 BOOT 那一路：KEY 单击在正文里是「回书库」，残留候选会在
+                // 重进阅读时把用户直接退回书库，也一并按超龄丢弃。
+                const bool fresh = (TickType_t)(now - rd_key_pending) <=
+                                   kUiPendingMaxAgeTicks;
                 rd_key_pending = 0;
-                if (reading_panel_shown()) reading_panel_close();
-                else reading_back_to_shelf();
-                acted = true;
+                if (fresh) {
+                    if (reading_panel_shown()) reading_panel_close();
+                    else reading_back_to_shelf();
+                    acted = true;
+                }
             }
 
             boot_was = boot_pressed;
@@ -1449,7 +1635,7 @@ void button_task(void *)
             active_work_page_load() == kWorkPageGameBoy &&
             !settings_page_requested() && !info_page_requested() &&
             !network_diag_page_requested() && !setup_portal_active_load() &&
-            !battery_low_mode_load();
+            !file_service_engaged_load() && !battery_low_mode_load();
 
         // 双击窗口过去了还没等到第二击 —— 这一下是单击，执行「换 ROM」。
         // 放在绑定页分支之前：进了绑定页就不会有遗留的单击排队。
@@ -1480,7 +1666,8 @@ void button_task(void *)
         // 设置页、信息页、诊断页、普通工作页都接受手柄全局导航；
         // 配网门户和低电量模式仍排除（避免误改关键设置）。
         const bool pad_nav_page =
-            !setup_portal_active_load() && !battery_low_mode_load() &&
+            !setup_portal_active_load() && !file_service_engaged_load() &&
+            !battery_low_mode_load() &&
             (settings_page_requested() || info_page_requested() ||
              network_diag_page_requested() ||
              is_work_page_enabled(active_page_now));
@@ -1544,6 +1731,7 @@ void button_task(void *)
                        !info_page_requested() &&
                        !network_diag_page_requested() &&
                        !setup_portal_active_load() &&
+                       !file_service_engaged_load() &&
                        !battery_low_mode_load()) {
                 TickType_t held = now - boot_pressed_since;
                 if (button_press_is_short(held)) {
@@ -1565,7 +1753,32 @@ void button_task(void *)
         }
 
         if (key_pressed) {
-            if (key_pressed_since == 0) {
+            const bool service_dialog =
+                setup_portal_active_load() || file_service_engaged_load();
+            if (service_dialog) {
+                // 服务弹窗（配网 / 文件服务）：其余按键一律不作数，只有长按
+                // KEY 能退出对应服务。网页侧的自动收尾仍然有效，这里给的是
+                // 「反悔 / 手动收工」的口子。
+                if (key_pressed_since == 0) {
+                    key_pressed_since = now;
+                    key_long_handled = false;
+                } else if (!key_long_handled &&
+                           button_press_is_long(now - key_pressed_since)) {
+                    key_long_handled = true;
+                    if (setup_portal_active_load()) {
+                        const bool requested = request_setup_portal_stop();
+                        ESP_LOGI(TAG,
+                                 "setup portal exit by long KEY: requested=%d",
+                                 requested ? 1 : 0);
+                    } else {
+                        const bool requested = request_file_service_stop();
+                        ESP_LOGI(TAG,
+                                 "file service exit by long KEY: requested=%d",
+                                 requested ? 1 : 0);
+                    }
+                    notify_ui_task();
+                }
+            } else if (key_pressed_since == 0) {
                 key_pressed_since = now;
                 key_press_opened_settings = false;
                 key_long_handled = false;
@@ -1603,6 +1816,14 @@ void button_task(void *)
                 notify_ui_task();
             }
         } else {
+            if (setup_portal_active_load() || file_service_engaged_load()) {
+                // 服务弹窗态不执行任何松开动作，只把状态机复位，
+                // 避免退出服务后残留一次长按/短按。
+                key_pressed_since = 0;
+                key_press_opened_settings = false;
+                key_long_handled = false;
+                key_press_stopped_alert = false;
+            }
             if (key_pressed_since != 0 && !key_press_stopped_alert &&
                 !key_long_handled && game_idle_page) {
                 // 游戏页 idle：KEY 短按 = 执行当前焦点项。
@@ -1618,7 +1839,8 @@ void button_task(void *)
             if (key_pressed_since != 0 && !key_press_stopped_alert &&
                 !key_long_handled && !settings_page_requested() &&
                 active_work_page_load() == kWorkPageWeatherClock &&
-                !setup_portal_active_load() && !battery_low_mode_load() &&
+                !setup_portal_active_load() && !file_service_engaged_load() &&
+                !battery_low_mode_load() &&
                 button_press_is_short(now - key_pressed_since)) {
                 // 天气时钟：KEY 短按回主菜单（BOOT 短按只切两个子页）。
                 return_to_main_menu();

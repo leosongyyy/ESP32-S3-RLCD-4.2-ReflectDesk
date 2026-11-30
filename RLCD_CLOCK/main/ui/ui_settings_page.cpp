@@ -1,250 +1,549 @@
-// 构建并刷新设置页及其菜单交互。
+// 设置页：左标签列（网络/声音/系统）+ 右分组卡片，整页 1bit canvas 直绘。
+//
+// 版式与 tests/settings_preview.py 一一对应（400x300）：
+//   状态栏 0..33 → 题头 40 → 内容区 56..266 → 操作栏 282..299
+//   左标签列 8..130（3 个 70 高标签，选中反白）
+//   右卡片列 136..392（当前组完整卡 + 下一组露头）
+//
+// 线程模型与游戏页一致：本文件的 LVGL 操作只发生在 ui_task 内，
+// 按键任务只改导航状态与设置值，绘制统一走 update_settings_page() 的脏判定。
 #include "ui_settings_page.h"
-#include "ui_settings_visual_style.h"
 
-#include "alarm_services.h"
-#include "app_constexpr.h"
+#include "app_display_config.h"
 #include "app_metadata.h"
-#include "app_tick_time.h"
-#include "chime_runtime_state.h"
-
+#include "engine_api.h"
+#include "battery_runtime_state.h"
+#include "ui_canvas_primitives.h"
 #include "ui_page_state.h"
+#include "ui_pixel_text.h"
 #include "ui_settings_content.h"
 #include "ui_settings_feedback.h"
 #include "ui_settings_layout.h"
 #include "ui_settings_navigation.h"
+#include "ui_status_bar.h"
 #include "ui_widgets.h"
-#include "ui_work_page_catalog.h"
-#include "work_page_ids.h"
 
-#include <esp_attr.h>
+#include "assets/menu_icons.h"
+
 #include <esp_log.h>
-
+#include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 namespace {
-namespace settings_layout = ui_settings_layout;
+namespace L = ui_settings_layout;
 
-EXT_RAM_BSS_ATTR lv_obj_t *s_settings_labels[kSettingsLabelCount];
-EXT_RAM_BSS_ATTR lv_obj_t *s_settings_switch_dots[kSettingsSecondaryMaxCount];
-lv_obj_t *s_settings_feedback_label;
+constexpr int W = kDisplayWidth;
+constexpr int H = kDisplayHeight;
 
-struct SettingsRenderWorkspace {
-    char secondary_items[kSettingsSecondaryMaxCount][kSettingsSecondaryTextSize];
+// 左标签列的三组图标，与 contract 里的组编号一一对应。
+constexpr const char *kTabIcons[kSettingsPrimaryCount] = {
+    "settings_tab_network_26", "settings_tab_sound_26", "settings_tab_system_26"};
+
+// 行内图标，顺序与各组 item 编号一致。
+constexpr const char *kNetworkIcons[kSettingsItemCountMax] = {
+    "wifi_18", "settings_sync_18", "settings_weather_18", "settings_city_18",
+    ""};
+constexpr const char *kSoundIcons[kSettingsItemCountMax] = {
+    "settings_volume_18", "settings_music_18", "settings_tone_18",
+    "settings_chime_18", ""};
+constexpr const char *kSystemIcons[kSettingsItemCountMax] = {
+    "settings_files_18", "bluetooth_18", "wifi_off_18", "settings_diag_18",
+    "settings_info_18"};
+
+constexpr const char *kHeaderEn = "SETTINGS";
+constexpr const char *kHeaderZh = "设置";
+constexpr const char *kHeaderIcon = "settings_gear_18";
+constexpr const char *kChevronIcon = "chevron_right_12";
+
+lv_obj_t *s_root = nullptr;
+lv_obj_t *s_canvas = nullptr;
+lv_color_t *s_buf = nullptr;
+
+uint32_t s_content_hash = 0;
+bool s_hash_valid = false;
+
+struct StatusCache {
+    bool valid = false;
+    int minute_key = -1;
+    int battery = -1;
+    bool wifi = false;
+    bool pad = false;
+    int temp10 = 0;
+    int hum10 = 0;
 };
+StatusCache s_status;
 
-struct SettingsRenderCache {
-    uint32_t magic;
-    lv_obj_t *settings_root;
-    int primary;
-    int selected;
-    int page_order_selection;
-    bool focus_secondary;
-    bool page_order_mode;
-    bool page_toggle_mode;
-};
-
-// update_settings_page() is serialized by the UI task. Keep its complete text
-// staging area out of that task's call stack while preserving rebuild-before-use.
-EXT_RAM_BSS_ATTR SettingsRenderWorkspace s_settings_render_workspace;
-// The same UI task owns this low-frequency comparison cache. Keep it outside
-// internal RAM and restore the non-zero sentinels explicitly before first use.
-EXT_RAM_BSS_ATTR SettingsRenderCache s_settings_render_cache;
-constexpr uint32_t kSettingsRenderCacheMagic = 0x53455443U; // "SETC"
-
-static_assert(sizeof(SettingsRenderWorkspace) ==
-                  kSettingsSecondaryMaxCount * kSettingsSecondaryTextSize,
-              "settings render workspace must contain only secondary text storage");
-static_assert(sizeof(SettingsRenderCache) <= 48,
-              "settings render cache must remain a compact UI-only state");
-static_assert(kWorkPageCount <= 8,
-              "settings switch snapshot stores the work-page mask in one byte");
-static_assert(sizeof(SettingsSecondaryStateSnapshot) <= 12,
-              "settings secondary snapshot must remain lightweight");
-
-SettingsSecondaryStateSnapshot settings_secondary_state_snapshot(
-    int primary,
-    const SettingsNavigationSnapshot &navigation)
+// ---------------- 画点原语 ----------------
+void put(int x, int y, bool ink = true)
 {
-    SettingsSecondaryStateSnapshot snapshot = {};
-    if (primary == kSettingsPrimarySound) {
-        const ChimeRuntimeSnapshot chime = chime_runtime_snapshot_load();
-        snapshot.hourly_chime_enabled = chime.hourly_enabled;
-        snapshot.all_day_chime_enabled = chime.all_day;
-        snapshot.volume_percent = chime.volume_percent;
-        snapshot.sound_index = chime.sound_index;
-    } else if (primary == kSettingsPrimaryDisplay) {
-        if (navigation.page_toggle_mode || navigation.page_order_mode) {
-            snapshot.work_page_enabled_mask = work_page_enabled_mask_load();
-        } else if (!navigation.page_order_mode) {
-            AlarmSnapshot alarm = {};
-            alarm_get_snapshot(&alarm);
-            snapshot.alarm_enabled = alarm.enabled;
-            snapshot.alarm_hour = alarm.hour;
-            snapshot.alarm_minute = alarm.minute;
-        }
-    }
-    return snapshot;
+    if (!s_buf || x < 0 || x >= W || y < 0 || y >= H) return;
+    s_buf[y * W + x] = ink ? lv_color_black() : lv_color_white();
 }
 
-bool work_page_enabled_in_switch_snapshot(
-    const SettingsSecondaryStateSnapshot &snapshot,
-    int page)
+void fill_rect(int x0, int y0, int x1, int y1, bool ink = true)
 {
-    if (!is_valid_work_page_id(page)) {
-        return false;
-    }
-    return (snapshot.work_page_enabled_mask &
-            static_cast<uint8_t>(1U << page)) != 0;
+    for (int y = y0; y <= y1; ++y)
+        for (int x = x0; x <= x1; ++x) put(x, y, ink);
 }
 
-int collect_visible_work_page_order(int *indices,
-                                    uint8_t *pages,
-                                    size_t capacity,
-                                    uint8_t enabled_mask)
+void rect_frame(int x0, int y0, int x1, int y1, bool ink = true)
 {
-    if (!indices || !pages || capacity == 0) {
-        return 0;
-    }
-    uint8_t order[kWorkPageCount] = {};
-    if (!work_page_order_copy(order, sizeof(order))) {
-        return 0;
-    }
-    int count = 0;
-    for (int order_index = 0; order_index < kWorkPageCount && (size_t)count < capacity; ++order_index) {
-        if ((enabled_mask & static_cast<uint8_t>(1U << order[order_index])) != 0) {
-            indices[count] = order_index;
-            pages[count] = order[order_index];
-            ++count;
-        }
-    }
-    return count;
+    for (int x = x0; x <= x1; ++x) { put(x, y0, ink); put(x, y1, ink); }
+    for (int y = y0; y <= y1; ++y) { put(x0, y, ink); put(x1, y, ink); }
 }
 
-#define SETTINGS_PRIMARY_LABEL_CREATE_FAILED_FORMAT "settings primary label create failed index=%d"
-#define SETTINGS_SECONDARY_LABEL_CREATE_FAILED_FORMAT "settings secondary label create failed index=%d"
-#define SETTINGS_SWITCH_DOT_CREATE_FAILED_FORMAT "settings switch dot create failed index=%d"
-
-constexpr const char *kSettingsPrimaryItems[kSettingsPrimaryCount] = {"网络", "声音", "显示", "系统"};
-constexpr const char *kSettingsPageOrderEntryFormat = "%d %s";
-#define SETTINGS_SWITCH_SLOT_INDEX_OUT_OF_RANGE_FORMAT "settings switch slot index out of range: %d"
-constexpr const char *kSettingsLabelPlaceholder = "--";
-
-enum SettingsMenuColumn {
-    kSettingsMenuPrimaryColumn,
-    kSettingsMenuSecondaryColumn,
-};
-
-int settings_long_item_y(int primary)
+void hline(int x0, int x1, int y, bool ink = true)
 {
-    return primary == kSettingsPrimarySystem
-               ? settings_layout::kSettingsSystemLongItemY
-               : settings_layout::kSettingsDisplayLongItemY;
+    for (int x = x0; x <= x1; ++x) put(x, y, ink);
 }
 
-void reset_settings_render_cache()
+void vline(int x, int y0, int y1, bool ink = true)
 {
-    SettingsRenderCache &cache = s_settings_render_cache;
-    cache = {};
-    cache.magic = kSettingsRenderCacheMagic;
-    cache.primary = -1;
-    cache.selected = -1;
-    cache.page_order_selection = -1;
+    for (int y = y0; y <= y1; ++y) put(x, y, ink);
 }
 
-SettingsRenderCache &settings_render_cache()
+void rounded_fill(int x0, int y0, int x1, int y1, int r, bool ink = true)
 {
-    if (s_settings_render_cache.magic != kSettingsRenderCacheMagic) {
-        reset_settings_render_cache();
-    }
-    return s_settings_render_cache;
-}
-
-static_assert(settings_layout::kSettingsListRowCount == kSettingsSecondaryMaxCount,
-              "settings list rows must match secondary slot count");
-static_assert(settings_layout::kSettingsGridCapacity >= kWorkPageCount,
-              "settings grid capacity must cover all work pages");
-static_assert(settings_layout::kSettingsGridCapacity >= kSystemSettingsGridItemCount,
-              "settings grid capacity must cover system grid items");
-static_assert(settings_layout::kSettingsGridCapacity >= kDisplaySettingsGridItemCount,
-              "settings grid capacity must cover display grid items");
-static_assert(array_count(kSettingsPrimaryItems) == kSettingsPrimaryCount,
-              "settings primary item table must match primary count");
-static_assert(array_count(s_settings_labels) == kSettingsLabelCount,
-              "settings label storage must match configured label count");
-static_assert(array_count(s_settings_switch_dots) == kSettingsSecondaryMaxCount,
-              "settings switch dot storage must match secondary slot count");
-static_assert(cstr_array_nonempty(kSettingsPrimaryItems), "settings primary menu texts must be non-empty");
-static_assert(settings_layout::kSettingsGridColumns > 0,
-              "settings grid must have columns");
-static_assert(settings_layout::kSettingsGridColW > 0 &&
-                  settings_layout::kSettingsSecondaryH > 0,
-              "settings grid item size must be positive");
-static_assert(settings_layout::kSettingsSystemLongItemY >= 0 &&
-                  settings_layout::kSettingsDisplayLongItemY >= 0,
-              "settings long item y positions must be non-negative");
-static_assert(settings_layout::kSettingsListRowCount >= kSettingsPrimaryCount,
-              "settings list rows must fit primary menu items");
-
-void hide_settings_switch_slot(int index)
-{
-    if (!settings_secondary_index_valid(index)) {
-        ESP_LOGW(TAG, SETTINGS_SWITCH_SLOT_INDEX_OUT_OF_RANGE_FORMAT, index);
+    if (r <= 0) {
+        fill_rect(x0, y0, x1, y1, ink);
         return;
     }
-    if (s_settings_switch_dots[index]) {
-        set_obj_visible(s_settings_switch_dots[index], false);
+    fill_rect(x0 + r, y0, x1 - r, y1, ink);
+    fill_rect(x0, y0 + r, x1, y1 - r, ink);
+    for (int dy = 0; dy < r; ++dy) {
+        const int span = r - 1 - dy;
+        fill_rect(x0 + r - span, y0 + dy, x1 - r + span, y0 + dy, ink);
+        fill_rect(x0 + r - span, y1 - dy, x1 - r + span, y1 - dy, ink);
     }
 }
 
-lv_obj_t *build_settings_menu_label(lv_obj_t *screen,
-                                    int x,
-                                    int y,
-                                    int width,
-                                    int index,
-                                    SettingsMenuColumn column)
+void rounded_frame(int x0, int y0, int x1, int y1, int r)
 {
-    lv_obj_t *label = make_label(screen,
-                                 x,
-                                 y,
-                                 width,
-                                 settings_layout::kSettingsSecondaryH,
-                                 kSettingsLabelPlaceholder);
-    if (!label) {
-        if (column == kSettingsMenuPrimaryColumn) {
-            ESP_LOGW(TAG, SETTINGS_PRIMARY_LABEL_CREATE_FAILED_FORMAT, index);
+    rounded_fill(x0, y0, x1, y1, r);
+    rounded_fill(x0 + 1, y0 + 1, x1 - 1, y1 - 1, r > 0 ? r - 1 : 0, false);
+}
+
+void invalidate(int x0, int y0, int x1, int y1)
+{
+    invalidate_canvas_rect(s_canvas, x0, y0, x1, y1);
+}
+
+// ---------------- 图标 ----------------
+const menu_icon_t *find_icon(const char *name)
+{
+    for (int i = 0; i < MENU_ICON_COUNT; ++i)
+        if (strcmp(kMenuIcons[i].name, name) == 0) return &kMenuIcons[i];
+    return nullptr;
+}
+
+// ink=false 按纸色画，用在反白标签上：黑底上的图标必须是白的。
+void draw_icon(const char *name, int x, int y, bool ink = true)
+{
+    const menu_icon_t *ic = find_icon(name);
+    if (!ic) return;
+    for (int row = 0; row < ic->h; ++row) {
+        for (int b = 0; b < ic->stride; ++b) {
+            const uint8_t byte = ic->bits[row * ic->stride + b];
+            if (!byte) continue;
+            for (int bit = 0; bit < 8; ++bit) {
+                if (byte & (1 << (7 - bit))) put(x + b * 8 + bit, y + row, ink);
+            }
+        }
+    }
+}
+
+const char *item_icon(int primary, int index)
+{
+    if (index < 0 || index >= settings_item_count(primary)) return "";
+    switch (primary) {
+    case kSettingsPrimaryNetwork:
+        return kNetworkIcons[index];
+    case kSettingsPrimarySound:
+        return kSoundIcons[index];
+    case kSettingsPrimarySystem:
+        return kSystemIcons[index];
+    default:
+        return "";
+    }
+}
+
+// ---------------- 状态栏 ----------------
+int minute_key_of(const struct tm &t)
+{
+    return (t.tm_year + 1900) * 100000 + (t.tm_mon + 1) * 10000 +
+           t.tm_mday * 100 + t.tm_hour * 60 + t.tm_min;
+}
+
+void refresh_status_bar(const struct tm &local)
+{
+    const int battery = battery_percent_load();
+    const StatusBarData data = status_bar_system_data(&local, battery);
+
+    if (!s_status.valid) {
+        status_bar_draw(s_canvas, s_buf, data);
+        s_status.valid = true;
+    } else {
+        if (minute_key_of(local) != s_status.minute_key) {
+            status_bar_refresh_clock(s_canvas, s_buf, &local);
+        }
+        if (battery != s_status.battery) {
+            status_bar_refresh_battery(s_canvas, s_buf, battery);
+        }
+        if (data.wifi_on != s_status.wifi) {
+            status_bar_refresh_wifi(s_canvas, s_buf, data.wifi_on);
+        }
+        if (data.pad_ready != s_status.pad) {
+            status_bar_refresh_pad(s_canvas, s_buf, data.pad_ready);
+        }
+        const int temp10 = data.sensor_ok ? (int)(data.temperature * 10.0f) : -10000;
+        const int hum10 = data.sensor_ok ? (int)(data.humidity * 10.0f) : -10000;
+        if (temp10 != s_status.temp10 || hum10 != s_status.hum10) {
+            status_bar_refresh_env(s_canvas, s_buf, data.sensor_ok,
+                                   data.temperature, data.humidity);
+        }
+    }
+
+    s_status.minute_key = minute_key_of(local);
+    s_status.battery = battery;
+    s_status.wifi = data.wifi_on;
+    s_status.pad = data.pad_ready;
+    s_status.temp10 = data.sensor_ok ? (int)(data.temperature * 10.0f) : -10000;
+    s_status.hum10 = data.sensor_ok ? (int)(data.humidity * 10.0f) : -10000;
+}
+
+// ---------------- 题头 ----------------
+// 齿轮按 12px 文字的墨迹中心对齐：字墨迹在 top..top+10，中心 top+5；
+// 18px 图标的墨迹在框内偏下 1px，所以框顶放在 top-4。
+void draw_header(int primary)
+{
+    draw_icon(kHeaderIcon, L::kHeaderIconX, L::kHeaderIconY);
+    int x = pixel_text_12(s_buf, L::kHeaderTextX, L::kHeaderTop, kHeaderEn);
+    pixel_text_12(s_buf, x + 6, L::kHeaderTop, kHeaderZh);
+
+    char page[24];
+    snprintf(page, sizeof(page), "PAGE %d / %d", primary + 1, kSettingsPrimaryCount);
+    pixel_text_8(s_buf, L::kCardX1 - pixel_text_8_width(page), L::kHeaderPageTop, page);
+}
+
+// ---------------- 左标签列 ----------------
+void draw_tabs(int primary)
+{
+    rect_frame(L::kTabX0, L::kContentTop, L::kTabX1, L::kContentBottom);
+    for (int i = 0; i < kSettingsPrimaryCount; ++i) {
+        const int y0 = L::kContentTop + i * L::kTabHeight;
+        const int y1 = y0 + L::kTabHeight;
+        if (i) hline(L::kTabX0 + 1, L::kTabX1 - 1, y0);
+
+        const bool selected = i == primary;
+        bool ink = true;
+        if (selected) {
+            // 反白：400px 屏上点阵底纹会把 12px 字糊成灰块，选中态只用实心黑底。
+            fill_rect(L::kTabX0 + 1, y0 + 1, L::kTabX1 - 1, y1 - 1);
+            ink = false;
+        }
+        const int ty = y0 + (L::kTabHeight - 34) / 2;
+        draw_icon(kTabIcons[i], L::kTabIconX, ty, ink);
+        const int tx = L::kTabIconX + 32;
+        pixel_text_12(s_buf, tx, ty + 1, settings_primary_en(i), 1, 0, ink);
+        pixel_text_12(s_buf, tx, ty + 17, settings_primary_zh(i), 1, 0, ink);
+    }
+}
+
+// ---------------- 行内控件 ----------------
+int cells_width(int cells)
+{
+    const int cw = cells == 10 ? 4 : 5;
+    const int gap = cells == 10 ? 1 : 2;
+    return cells * cw + (cells - 1) * gap;
+}
+
+void draw_cells(int right, int top, int filled, int cells)
+{
+    const int cw = cells == 10 ? 4 : 5;
+    const int gap = cells == 10 ? 1 : 2;
+    int x = right - cells_width(cells);
+    for (int k = 0; k < cells; ++k) {
+        const int bx = x + k * (cw + gap);
+        if (k < filled) fill_rect(bx, top, bx + cw - 1, top + 9);
+        else rect_frame(bx, top, bx + cw - 1, top + 9);
+    }
+}
+
+int radios_width(int count)
+{
+    return count * (9 + 2 + 6) + (count > 0 ? (count - 1) * 10 : 0);
+}
+
+void draw_radios(int right, int top, int count, int selected)
+{
+    int x = right - radios_width(count);
+    for (int k = 0; k < count; ++k) {
+        const int cx = x + k * (9 + 2 + 6 + 10);
+        // 选中实心方块、未选中空心方块。1bit 屏上圆点的弧边会被量化成
+        // 一圈不完整的像素，远看像个灰点；方块的边角像素是直的，判断更准。
+        if (k == selected) {
+            fill_rect(cx, top, cx + 8, top + 8);
         } else {
-            ESP_LOGW(TAG, SETTINGS_SECONDARY_LABEL_CREATE_FAILED_FORMAT, index);
+            rect_frame(cx, top, cx + 8, top + 8);
         }
-        return nullptr;
+        char num[4];
+        snprintf(num, sizeof(num), "%d", k + 1);
+        pixel_text_8(s_buf, cx + 11, top + 1, num);
     }
-    lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
-    center_align_label(label);
-    if(column==kSettingsMenuPrimaryColumn) settings_attach_category_marker(label);
-    return label;
 }
 
-}
-
-static void style_settings_item(lv_obj_t *label, bool selected, bool primary=false)
+void draw_switch(int right, int top, bool on)
 {
-    settings_visual_style(label, selected, primary);
+    const int x0 = right - 34;
+    const int y1 = top + 15;
+    if (on) {
+        rounded_fill(x0, top, right, y1, 8);
+        rounded_fill(right - 14, top + 1, right - 2, y1 - 1, 7, false);
+    } else {
+        rounded_frame(x0, top, right, y1, 8);
+        rounded_fill(x0 + 3, top + 3, x0 + 12, y1 - 3, 5);
+    }
 }
 
-static void style_settings_switch_dot(lv_obj_t *dot, bool on, bool selected)
+// ---------------- 一行 ----------------
+void draw_row(int primary, int index, int y, bool selected)
 {
-    if (!dot) {
+    char value[kSettingsValueSize] = {};
+    settings_item_value(primary, index, gameboy_pad_connected(), value, sizeof(value));
+    const SettingsRowSpec spec = settings_item_row_spec(primary, index);
+
+    draw_icon(item_icon(primary, index), L::kRowIconX, y + L::kRowIconYOffset);
+
+    const int text_top = y + L::kRowTextTopOffset;
+    int x = pixel_text_12(s_buf, L::kRowTextX, text_top,
+                          settings_item_en(primary, index));
+    x = pixel_text_12(s_buf, x + L::kRowEnZhGap, text_top,
+                      settings_item_zh(primary, index));
+    (void)x;
+
+    int value_right = L::kRowValueRight;
+    switch (spec.control) {
+    case SettingsRowControl::kSwitch:
+        draw_switch(L::kRowControlRight, y + 4, spec.selected != 0);
+        value_right = L::kRowControlRight - 40;
+        break;
+    case SettingsRowControl::kLevelCells:
+        draw_cells(L::kRowControlRight, y + 7, spec.selected, spec.cells);
+        value_right = L::kRowControlRight - cells_width(spec.cells) - 6;
+        break;
+    case SettingsRowControl::kRadios:
+        draw_radios(L::kRowControlRight, y + 7, spec.cells, spec.selected);
+        value_right = L::kRowControlRight - radios_width(spec.cells) - 4;
+        break;
+    case SettingsRowControl::kChevron:
+    default:
+        draw_icon(kChevronIcon, L::kCardX1 - 16, y + 6);
+        value_right = L::kRowValueRight;
+        break;
+    }
+
+    if (value[0]) {
+        const int vw = pixel_text_12_width(value);
+        pixel_text_12(s_buf, value_right - vw, text_top, value);
+    }
+
+    if (selected) {
+        // 选中行不反白，只用左右两条细竖线框住：反白会把 12px 中文糊掉。
+        vline(L::kCardX0 + 1, y, y + L::kCardRowHeight - 1);
+        vline(L::kCardX1 - 1, y, y + L::kCardRowHeight - 1);
+    }
+}
+
+// ---------------- 卡片 ----------------
+// row_limit < 0 表示画完整卡片（含脚注）；否则只画前 row_limit 行且不封底，
+// 读起来是「下面还有」。
+void draw_card(int primary, int ytop, int row_limit, int selected_index,
+               bool open_bottom, const char *footnote)
+{
+    const bool full = row_limit < 0;
+    const int shown = full ? settings_item_count(primary) : row_limit;
+    const int height = L::kCardTitleHeight + shown * L::kCardRowHeight +
+                       (full && footnote ? L::kCardFootHeight : 0);
+    if (open_bottom) {
+        hline(L::kCardX0, L::kCardX1, ytop);
+        vline(L::kCardX0, ytop, ytop + height);
+        vline(L::kCardX1, ytop, ytop + height);
+    } else {
+        rect_frame(L::kCardX0, ytop, L::kCardX1, ytop + height);
+    }
+
+    const int title_top = ytop + 4;
+    int x = pixel_text_12(s_buf, L::kCardX0 + 6, title_top,
+                          settings_primary_en(primary));
+    pixel_text_12(s_buf, x + 5, title_top, settings_primary_zh(primary));
+    hline(L::kCardX0 + 1, L::kCardX1 - 1, ytop + L::kCardTitleHeight);
+
+    for (int i = 0; i < shown; ++i) {
+        draw_row(primary, i, ytop + L::kCardTitleHeight + i * L::kCardRowHeight,
+                 selected_index >= 0 && i == selected_index);
+    }
+
+    if (full && footnote) {
+        const int line_y = ytop + height - L::kCardFootHeight;
+        hline(L::kCardX0 + 1, L::kCardX1 - 1, line_y);
+        char fit[kSettingsFootnoteSize];
+        pixel_text_fit(fit, sizeof(fit), footnote,
+                       L::kCardX1 - L::kCardX0 - 12);
+        pixel_text_12(s_buf, L::kCardX0 + 6, line_y + 3, fit);
+    }
+}
+
+// ---------------- 底部操作栏 ----------------
+void draw_action_bar(int primary)
+{
+    hline(0, W - 1, L::kBarY);
+    draw_icon("dpad_12", 8, L::kBarY + 4);
+    // 与主菜单/游戏页同一套坐标：MOVE 必须用 -1 字距，否则「浏览」会顶到分隔线。
+    int x = pixel_text_12(s_buf, 30, L::kBarY + 6, "MOVE", 1, -1);
+    pixel_text_12(s_buf, x + 4, L::kBarY + 6, "浏览");
+    vline(88, L::kBarY + 3, H - 3);
+
+    rounded_fill(94, L::kBarY + 4, 108, L::kBarY + 15, 2);
+    pixel_text_12(s_buf, 99, L::kBarY + 6, "A", 1, 0, false);
+    x = pixel_text_12(s_buf, 113, L::kBarY + 5, "EDIT");
+    pixel_text_12(s_buf, x + 4, L::kBarY + 6, "修改");
+    vline(186, L::kBarY + 3, H - 3);
+
+    rounded_fill(192, L::kBarY + 4, 206, L::kBarY + 15, 2);
+    pixel_text_12(s_buf, 197, L::kBarY + 6, "B", 1, 0, false);
+    x = pixel_text_12(s_buf, 211, L::kBarY + 5, "BACK");
+    pixel_text_12(s_buf, x + 4, L::kBarY + 6, "返回");
+
+    for (int k = 0; k < 4; ++k) {
+        const int bx = W - 40 + k * 9;
+        if (k < primary + 1) fill_rect(bx, L::kBarY + 5, bx + 6, L::kBarY + 13);
+        else rect_frame(bx, L::kBarY + 5, bx + 6, L::kBarY + 13);
+    }
+}
+
+// ---------------- 内容区 ----------------
+void draw_page(int primary, int selected_index, bool focus_secondary,
+               const char *footnote)
+{
+    draw_header(primary);
+    draw_tabs(primary);
+
+    int y = L::kContentTop;
+    draw_card(primary, y, -1, focus_secondary ? selected_index : -1, false, footnote);
+    y += L::kCardTitleHeight + settings_item_count(primary) * L::kCardRowHeight +
+         L::kCardFootHeight + 6;
+
+    for (int i = primary + 1; i < kSettingsPrimaryCount; ++i) {
+        if (y + L::kCardTitleHeight + L::kCardRowHeight > L::kContentBottom - 2) break;
+        int fit = (L::kContentBottom - 2 - y - L::kCardTitleHeight) / L::kCardRowHeight;
+        if (fit > L::kPeekMaxRows) fit = L::kPeekMaxRows;
+        draw_card(i, y, fit, -1, true, nullptr);
+        y += L::kCardTitleHeight + fit * L::kCardRowHeight + 4;
+    }
+
+    draw_action_bar(primary);
+}
+
+void redraw_all(int primary, int selected_index, bool focus_secondary,
+                const char *footnote, const struct tm &local)
+{
+    if (!s_buf) return;
+    fill_rect(0, 0, W - 1, H - 1, false);
+    status_bar_draw(s_canvas, s_buf,
+                    status_bar_system_data(&local, battery_percent_load()));
+    s_status.valid = true;
+    s_status.minute_key = minute_key_of(local);
+    s_status.battery = battery_percent_load();
+    const StatusBarData data = status_bar_system_data(&local, battery_percent_load());
+    s_status.wifi = data.wifi_on;
+    s_status.pad = data.pad_ready;
+    s_status.temp10 = data.sensor_ok ? (int)(data.temperature * 10.0f) : -10000;
+    s_status.hum10 = data.sensor_ok ? (int)(data.humidity * 10.0f) : -10000;
+    draw_page(primary, selected_index, focus_secondary, footnote);
+    invalidate(0, 0, W - 1, H - 1);
+}
+
+void redraw_content(int primary, int selected_index, bool focus_secondary,
+                    const char *footnote)
+{
+    if (!s_buf) return;
+    fill_rect(0, L::kStatusHeight, W - 1, H - 1, false);
+    draw_page(primary, selected_index, focus_secondary, footnote);
+    invalidate(0, L::kStatusHeight, W - 1, H - 1);
+}
+
+// 内容签名：把这次要画的东西拼成一段短文本再哈希，值一变就重画。
+// 比逐字段比较省事，也不用担心漏掉某一项（音色、城市这类都是动态值）。
+uint32_t content_hash(int primary, int selected_index, bool focus_secondary,
+                      const char *footnote)
+{
+    // 13 行 ×（英文 + 值 + 控件 + 选中）最坏约 500 字节，给足余量。
+    // 截断会让不同内容撞出同一个哈希，脏判定失效。
+    char sig[512];
+    int n = snprintf(sig, sizeof(sig), "%d|%d|%d|%s|",
+                     primary, focus_secondary ? selected_index : -1,
+                     kSettingsPrimaryCount, footnote ? footnote : "");
+    for (int g = 0; g < kSettingsPrimaryCount; ++g) {
+        const int count = settings_item_count(g);
+        for (int i = 0; i < count && n > 0 &&
+                        n < (int)sizeof(sig); ++i) {
+            char value[kSettingsValueSize] = {};
+            settings_item_value(g, i, gameboy_pad_connected(), value, sizeof(value));
+            const SettingsRowSpec spec = settings_item_row_spec(g, i);
+            n += snprintf(sig + n, sizeof(sig) - n, "%s:%s:%d:%d;",
+                          settings_item_en(g, i), value,
+                          (int)spec.control, spec.selected);
+        }
+    }
+    uint32_t h = 2166136261u;
+    for (int i = 0; sig[i] && i < (int)sizeof(sig); ++i) {
+        h ^= (uint8_t)sig[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+// 卡片脚注的取文案顺序：操作反馈 > 光标所在行的功能简介 > 组摘要。
+// 反馈优先级最高，用户按完键能立刻看到结果；没有反馈时就让光标位置
+// 决定说明内容，免得脚注一直挂着一句和当前行无关的话。
+void compose_footnote(int primary, int selected, bool focus_secondary,
+                      char *out, size_t bytes)
+{
+    if (!out || bytes == 0) {
         return;
     }
-    lv_color_t fg = selected ? lv_color_white() : lv_color_black();
-    lv_color_t bg = selected ? lv_color_black() : lv_color_white();
-    lv_obj_set_style_bg_color(dot, on ? fg : bg, LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_color(dot, fg, LV_PART_MAIN);
-    lv_obj_set_style_border_width(dot, 2, LV_PART_MAIN);
-    lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-    lv_obj_set_style_pad_all(dot, 0, LV_PART_MAIN);
+    out[0] = '\0';
+    SettingsFeedbackSnapshot feedback;
+    if (settings_feedback_snapshot_load(xTaskGetTickCount(), &feedback) &&
+        feedback.active) {
+        snprintf(out, bytes, "%s", feedback.text);
+        return;
+    }
+    if (focus_secondary) {
+        settings_item_hint(primary, selected, out, bytes);
+    }
+    if (!out[0]) {
+        settings_group_footnote(primary, out, bytes);
+    }
 }
+
+void now_local(struct tm *out)
+{
+    memset(out, 0, sizeof(*out));
+    const time_t now = time(nullptr);
+    localtime_r(&now, out);
+    if (out->tm_year < 124) {
+        // RTC 还没对上时给一个固定时间，别把 1970 画上去。
+        memset(out, 0, sizeof(*out));
+        out->tm_year = 126;
+        out->tm_mon = 10;
+        out->tm_mday = 29;
+        out->tm_hour = 9;
+        out->tm_min = 41;
+    }
+}
+} // namespace
 
 void build_settings_page()
 {
@@ -258,364 +557,87 @@ void build_settings_page()
                  (unsigned)memory.free_size, (unsigned)memory.free_biggest_size);
         return;
     }
-    lv_obj_t *screen = create_page_root();
-    if (!screen) {
+    s_root = create_page_root();
+    if (!s_root) {
         return;
     }
-    set_auxiliary_page_root(AuxiliaryPage::kSettings, screen);
-    lv_obj_add_flag(screen, LV_OBJ_FLAG_HIDDEN);
+    set_auxiliary_page_root(AuxiliaryPage::kSettings, s_root);
 
-    make_centered_label(screen,
-                        24,
-                        18,
-                        352,
-                        28,
-                        "设置",
-                        "settings title create failed");
-    make_black_bar(screen, 24, 52, 352, 3);
-
-    make_black_bar(screen, 136, 62, 2, 174);
-
-    for (int i = 0; i < kSettingsPrimaryCount; ++i) {
-        s_settings_labels[i] = build_settings_menu_label(screen,
-                                                         settings_layout::kSettingsPrimaryX,
-                                                         settings_layout::kSettingsListRowY[i],
-                                                         settings_layout::kSettingsPrimaryW,
-                                                         i,
-                                                         kSettingsMenuPrimaryColumn);
+    s_canvas = lv_canvas_create(s_root);
+    if (!s_canvas) {
+        ESP_LOGW(TAG, "settings canvas create failed");
+        return;
     }
-    for (int i = 0; i < kSettingsSecondaryMaxCount; ++i) {
-        int slot = kSettingsPrimaryCount + i;
-        s_settings_labels[slot] = build_settings_menu_label(screen,
-                                                            settings_layout::kSettingsSecondaryX,
-                                                            settings_layout::kSettingsListRowY[i],
-                                                            settings_layout::kSettingsSecondaryW,
-                                                            i,
-                                                            kSettingsMenuSecondaryColumn);
-        s_settings_switch_dots[i] = lv_obj_create(screen);
-        if (s_settings_switch_dots[i]) {
-            lv_obj_clear_flag(s_settings_switch_dots[i], LV_OBJ_FLAG_SCROLLABLE);
-            set_obj_box(s_settings_switch_dots[i],
-                        settings_layout::kSettingsSwitchDotX,
-                        settings_layout::kSettingsListRowY[i] +
-                            settings_layout::kSettingsSwitchDotYOffset,
-                        settings_layout::kSettingsSwitchDotSize,
-                        settings_layout::kSettingsSwitchDotSize);
-            style_settings_switch_dot(s_settings_switch_dots[i], false, false);
-            lv_obj_add_flag(s_settings_switch_dots[i], LV_OBJ_FLAG_HIDDEN);
-        } else {
-            ESP_LOGW(TAG, SETTINGS_SWITCH_DOT_CREATE_FAILED_FORMAT, i);
-        }
-    }
-    s_settings_feedback_label = make_centered_label(screen,
-                                                    24,
-                                                    246,
-                                                    352,
-                                                    20,
-                                                    "",
-                                                    "settings feedback label create failed");
+    lv_obj_clear_flag(s_canvas, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_pos(s_canvas, 0, 0);
+    lv_obj_set_size(s_canvas, W, H);
+    lv_obj_set_style_pad_all(s_canvas, 0, 0);
+    lv_obj_set_style_border_width(s_canvas, 0, 0);
 
-    make_centered_label(screen,
-                        24,
-                        270,
-                        352,
-                        22,
-                        "KEY选择  长按返回  BOOT确认",
-                        "settings hint label create failed");
+    s_buf = alloc_canvas_buffer(W, H);
+    if (!s_buf) {
+        ESP_LOGW(TAG, "settings canvas buffer alloc failed");
+        return;
+    }
+    lv_canvas_set_buffer(s_canvas, s_buf, W, H, LV_IMG_CF_TRUE_COLOR);
+
+    lv_obj_add_flag(s_root, LV_OBJ_FLAG_HIDDEN);
+
+    s_hash_valid = false;
+    s_status = StatusCache{};
+    // 中文一律取 TF 卡上的全字库（12px），内置子集只兜底 ASCII 与没插卡的情况。
+    // 设置页新加的「配网 / 蓝牙手柄 / 提醒时段」这些字不在内置子集里，
+    // 不挂载就会画成空白。
+    pixel_text_ensure_font();
+
+    struct tm local;
+    now_local(&local);
+    const SettingsNavigationSnapshot navigation = settings_navigation_snapshot();
+    const int primary = clamp_settings_primary(navigation.primary_selection);
+    const int selected = clamp_settings_secondary(primary, navigation.selection);
+    char foot[kSettingsFootnoteSize] = {};
+    compose_footnote(primary, selected, navigation.focus_secondary,
+                     foot, sizeof(foot));
+    redraw_all(primary, selected, navigation.focus_secondary, foot, local);
+    s_content_hash = content_hash(primary, selected, navigation.focus_secondary, foot);
+    s_hash_valid = true;
 }
-
-namespace {
-bool settings_render_selection_changed(int primary,
-                                       int selected,
-                                       const SettingsNavigationSnapshot &navigation)
-{
-    SettingsRenderCache &cache = settings_render_cache();
-    lv_obj_t *settings_root = auxiliary_page_root(AuxiliaryPage::kSettings);
-    bool selection_changed = settings_root != cache.settings_root ||
-                             selected != cache.selected ||
-                             primary != cache.primary ||
-                             navigation.focus_secondary != cache.focus_secondary ||
-                             navigation.page_toggle_mode != cache.page_toggle_mode ||
-                             navigation.page_order_mode != cache.page_order_mode ||
-                             navigation.page_order_selection != cache.page_order_selection;
-    if (selection_changed) {
-        cache.settings_root = settings_root;
-        cache.selected = selected;
-        cache.primary = primary;
-        cache.focus_secondary = navigation.focus_secondary;
-        cache.page_toggle_mode = navigation.page_toggle_mode;
-        cache.page_order_mode = navigation.page_order_mode;
-        cache.page_order_selection = navigation.page_order_selection;
-    }
-    return selection_changed;
-}
-
-bool update_settings_primary_items(int primary, bool selection_changed)
-{
-    bool changed = false;
-    for (int i = 0; i < kSettingsPrimaryCount; ++i) {
-        if (s_settings_labels[i]) {
-            changed |= set_label_text_if_changed(s_settings_labels[i], kSettingsPrimaryItems[i]);
-            if (selection_changed) {
-                style_settings_item(s_settings_labels[i], i == primary, true);
-            }
-        }
-    }
-    return changed;
-}
-
-bool layout_settings_secondary_slot(
-    int index,
-    int primary,
-    int visible_order_count,
-    const uint8_t *visible_order_pages,
-    const SettingsNavigationSnapshot &navigation,
-    char secondary_items[][kSettingsSecondaryTextSize])
-{
-    int slot = kSettingsPrimaryCount + index;
-    if (navigation.page_order_mode || navigation.page_toggle_mode) {
-        int manager_item_count = navigation.page_order_mode ? visible_order_count : kWorkPageCount;
-        if (index >= manager_item_count) {
-            set_obj_visible(s_settings_labels[slot], false);
-            hide_settings_switch_slot(index);
-            return false;
-        }
-        settings_layout::GridCell cell = settings_layout::settings_grid_cell(index);
-        lv_obj_set_pos(s_settings_labels[slot], cell.x, cell.y);
-        lv_obj_set_size(s_settings_labels[slot],
-                        settings_layout::kSettingsGridColW,
-                        settings_layout::kSettingsSecondaryH);
-        if (navigation.page_order_mode) {
-            format_secondary_text(secondary_items,
-                                  index,
-                                  kSettingsPageOrderEntryFormat,
-                                  index + 1,
-                                  work_page_name(visible_order_pages[index]));
-            hide_settings_switch_slot(index);
-        } else {
-            set_secondary_text(secondary_items, index, work_page_name(index));
-            if (s_settings_switch_dots[index]) {
-                lv_obj_set_pos(s_settings_switch_dots[index],
-                               cell.x + settings_layout::kSettingsGridSwitchDotXOffset,
-                               cell.y + settings_layout::kSettingsGridSwitchDotYOffset);
-            }
-        }
-    } else if (primary == kSettingsPrimarySystem || primary == kSettingsPrimaryDisplay) {
-        bool grid_item = primary == kSettingsPrimaryDisplay
-                             ? index < kDisplaySettingsGridItemCount
-                             : index < kSystemSettingsGridItemCount;
-        if (grid_item) {
-            settings_layout::GridCell cell = settings_layout::settings_grid_cell(index);
-            lv_obj_set_pos(s_settings_labels[slot], cell.x, cell.y);
-            lv_obj_set_size(s_settings_labels[slot],
-                            settings_layout::kSettingsGridColW,
-                            settings_layout::kSettingsSecondaryH);
-            if (s_settings_switch_dots[index]) {
-                lv_obj_set_pos(s_settings_switch_dots[index],
-                               cell.x + settings_layout::kSettingsGridSwitchDotXOffset,
-                               cell.y + settings_layout::kSettingsGridSwitchDotYOffset);
-            }
-        } else {
-            lv_obj_set_pos(s_settings_labels[slot],
-                           settings_layout::kSettingsSecondaryX,
-                           settings_long_item_y(primary));
-            lv_obj_set_size(s_settings_labels[slot],
-                            settings_layout::kSettingsSecondaryW,
-                            settings_layout::kSettingsSecondaryH);
-            hide_settings_switch_slot(index);
-        }
-    } else {
-        lv_obj_set_pos(s_settings_labels[slot],
-                       settings_layout::kSettingsSecondaryX,
-                       settings_layout::kSettingsListRowY[index]);
-        lv_obj_set_size(s_settings_labels[slot],
-                        settings_layout::kSettingsSecondaryW,
-                        settings_layout::kSettingsSecondaryH);
-        if (s_settings_switch_dots[index]) {
-            lv_obj_set_pos(s_settings_switch_dots[index],
-                           settings_layout::kSettingsSwitchDotX,
-                           settings_layout::kSettingsListRowY[index] +
-                               settings_layout::kSettingsSwitchDotYOffset);
-        }
-    }
-    return true;
-}
-
-void update_settings_switch_slot(int index,
-                                 int primary,
-                                 int selected,
-                                 bool visible,
-                                 const SettingsNavigationSnapshot &navigation,
-                                 const SettingsSecondaryStateSnapshot &secondary_state)
-{
-    bool dot_visible = false;
-    bool dot_on = false;
-    if (visible && primary == kSettingsPrimarySound) {
-        if (index >= kSoundSettingsHourlyItem) {
-            dot_visible = true;
-            dot_on = index == kSoundSettingsHourlyItem
-                         ? secondary_state.hourly_chime_enabled
-                         : secondary_state.all_day_chime_enabled;
-        }
-    } else if (visible &&
-               primary == kSettingsPrimaryDisplay &&
-               navigation.page_toggle_mode) {
-        dot_visible = true;
-        dot_on = work_page_enabled_in_switch_snapshot(secondary_state, index);
-    } else if (visible &&
-               primary == kSettingsPrimaryDisplay &&
-               !navigation.page_toggle_mode &&
-               !navigation.page_order_mode &&
-               index == kDisplaySettingsAlarmItem) {
-        dot_visible = true;
-        dot_on = secondary_state.alarm_enabled;
-    }
-    if (s_settings_switch_dots[index]) {
-        set_obj_visible(s_settings_switch_dots[index], dot_visible);
-        if (dot_visible) {
-            style_settings_switch_dot(s_settings_switch_dots[index],
-                                      dot_on,
-                                      navigation.focus_secondary && index == selected);
-        }
-    }
-}
-
-bool update_settings_secondary_items(
-    int primary,
-    int selected,
-    bool selection_changed,
-    const SettingsNavigationSnapshot &navigation,
-    const SettingsSecondaryStateSnapshot &secondary_state,
-    char secondary_items[][kSettingsSecondaryTextSize])
-{
-    bool changed = false;
-    int secondary_count = settings_secondary_count(primary);
-    int visible_order_indices[kWorkPageCount] = {};
-    uint8_t visible_order_pages[kWorkPageCount] = {};
-    int visible_order_count = navigation.page_order_mode
-                                  ? collect_visible_work_page_order(visible_order_indices,
-                                                                    visible_order_pages,
-                                                                    array_count(visible_order_indices),
-                                                                    secondary_state.work_page_enabled_mask)
-                                  : 0;
-    for (int i = 0; i < kSettingsSecondaryMaxCount; ++i) {
-        int slot = kSettingsPrimaryCount + i;
-        if (!s_settings_labels[slot]) {
-            continue;
-        }
-        if (!layout_settings_secondary_slot(i,
-                                            primary,
-                                            visible_order_count,
-                                            visible_order_pages,
-                                            navigation,
-                                            secondary_items)) {
-            continue;
-        }
-        bool visible = i < secondary_count;
-        if (navigation.page_order_mode) {
-            visible = i < visible_order_count;
-        } else if (navigation.page_toggle_mode) {
-            visible = i < kWorkPageCount;
-        }
-        set_obj_visible(s_settings_labels[slot], visible);
-        if (visible) {
-            changed |= set_label_text_if_changed(s_settings_labels[slot], secondary_items[i]);
-            if (selection_changed) {
-                int order_index = navigation.page_order_mode ? visible_order_indices[i] : -1;
-                bool selected_item = navigation.page_order_mode
-                                         ? order_index == navigation.page_order_selection
-                                     : navigation.page_toggle_mode
-                                         ? i == selected
-                                         : (navigation.focus_secondary && i == selected);
-                style_settings_item(s_settings_labels[slot], selected_item);
-                const bool compact_grid_item =
-                    (primary == kSettingsPrimarySystem && i < kSystemSettingsGridItemCount) ||
-                    (primary == kSettingsPrimaryDisplay && i < kDisplaySettingsGridItemCount);
-                if (compact_grid_item) {
-                    const bool display_switch_item =
-                        primary == kSettingsPrimaryDisplay &&
-                        !navigation.page_toggle_mode &&
-                        !navigation.page_order_mode &&
-                        i == kDisplaySettingsAlarmItem;
-                    lv_obj_set_style_pad_left(
-                        s_settings_labels[slot],
-                        display_switch_item
-                            ? settings_layout::kSettingsGridSwitchLabelLeftPadding
-                            : settings_layout::kSettingsGridLabelPadding,
-                        LV_PART_MAIN);
-                    lv_obj_set_style_pad_right(
-                        s_settings_labels[slot],
-                        display_switch_item
-                            ? settings_layout::kSettingsGridSwitchLabelRightPadding
-                            : settings_layout::kSettingsGridLabelPadding,
-                        LV_PART_MAIN);
-                }
-            }
-        }
-        update_settings_switch_slot(
-            i, primary, selected, visible, navigation, secondary_state);
-    }
-    return changed;
-}
-
-bool update_settings_feedback_label()
-{
-    if (!s_settings_feedback_label) {
-        return false;
-    }
-    TickType_t now = xTaskGetTickCount();
-    SettingsFeedbackSnapshot feedback;
-    if (!settings_feedback_snapshot_load(now, &feedback)) {
-        return false;
-    }
-    return set_label_text_if_changed(
-        s_settings_feedback_label,
-        feedback.active ? feedback.text : "");
-}
-} // namespace
 
 bool update_settings_page()
 {
-    SettingsRenderWorkspace &workspace = s_settings_render_workspace;
-    memset(&workspace, 0, sizeof(workspace));
-    SettingsNavigationSnapshot navigation = settings_navigation_snapshot();
-    int primary = clamp_settings_primary(navigation.primary_selection);
-    int selected = clamp_settings_selection_for_mode(primary,
-                                                     navigation.selection,
-                                                     navigation.page_toggle_mode);
-    if (navigation.page_order_mode) {
-        navigation.page_order_selection =
-            valid_enabled_work_page_order_index(navigation.page_order_selection);
+    if (!s_buf) {
+        return false;
     }
-    const SettingsSecondaryStateSnapshot secondary_state =
-        settings_secondary_state_snapshot(primary, navigation);
+    pixel_text_ensure_font();
+    struct tm local;
+    now_local(&local);
+    refresh_status_bar(local);
 
-    if (!navigation.page_order_mode && !navigation.page_toggle_mode) {
-        populate_settings_secondary_items(
-            primary, secondary_state, workspace.secondary_items);
+    const SettingsNavigationSnapshot navigation = settings_navigation_snapshot();
+    const int primary = clamp_settings_primary(navigation.primary_selection);
+    const int selected = clamp_settings_secondary(primary, navigation.selection);
+
+    // 反馈活着时脚注让位给反馈文案，用户按完键能立刻看到结果。
+    char foot[kSettingsFootnoteSize] = {};
+    compose_footnote(primary, selected, navigation.focus_secondary,
+                     foot, sizeof(foot));
+
+    const uint32_t hash =
+        content_hash(primary, selected, navigation.focus_secondary, foot);
+    if (s_hash_valid && hash == s_content_hash) {
+        return false;
     }
-    bool selection_changed =
-        settings_render_selection_changed(primary, selected, navigation);
-    bool changed = selection_changed;
-    changed |= update_settings_primary_items(primary, selection_changed);
-    changed |= update_settings_secondary_items(primary,
-                                               selected,
-                                               selection_changed,
-                                               navigation,
-                                               secondary_state,
-                                               workspace.secondary_items);
-    changed |= update_settings_feedback_label();
-    return changed;
+    s_content_hash = hash;
+    s_hash_valid = true;
+    redraw_content(primary, selected, navigation.focus_secondary, foot);
+    return true;
 }
 
 void clear_settings_page_object_refs()
 {
-    for (lv_obj_t *&label : s_settings_labels) {
-        label = nullptr;
-    }
-    for (lv_obj_t *&dot : s_settings_switch_dots) {
-        dot = nullptr;
-    }
-    s_settings_feedback_label = nullptr;
-    reset_settings_render_cache();
+    s_root = nullptr;
+    s_canvas = nullptr;
+    s_buf = nullptr;
+    s_hash_valid = false;
+    s_status = StatusCache{};
 }

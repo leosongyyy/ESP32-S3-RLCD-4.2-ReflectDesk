@@ -16,6 +16,7 @@
 #include "local_sensor_state.h"  // 本地温湿度
 #include "network/weather_state.h"
 #include "ui_canvas_primitives.h"
+#include "ui_status_bar.h"
 #include "wifi_portal_state.h"
 
 #include "assets/dseg_digits.h"
@@ -216,8 +217,9 @@ const Glyph12Ref *find_glyph12(uint32_t cp)
 {
     // 中文走卡上 19450 字全库，缺字时再落回固件内置子集。
     // ASCII 与标点继续走内置字库，保证和主菜单的英数字形完全一致。
-    if (cp >= 0x4E00 && cp <= 0x9FFF && book_font_ready()) {
-        const BookGlyph *g = book_font_glyph(cp);
+    // 走 UI 固定字库实例，不随阅读正文换字体。
+    if (cp >= 0x4E00 && cp <= 0x9FFF && book_font_ui_ready()) {
+        const BookGlyph *g = book_font_ui_glyph(cp);
         if (g) {
             s_glyph_view = {g->w, g->h, g->xoff, g->ytop, g->dw,
                             g->row_bytes, g->bits, true};
@@ -268,8 +270,11 @@ void blit_glyph(const Glyph12Ref *g, int x, int top,
             const uint8_t byte = g->bits[r * g->row_bytes + col / 8];
             if (byte & (1 << (7 - (col % 8)))) {
                 const int px = x + (g->xoff + col) * scale;
+                // 横向铺满 scale 个像素，再叠加 bold 的 1px 加粗。
+                // 只填 1px 的话源列之间会留白缝，2 倍及以上字号看着像被竖线划开。
                 fill_rect(px, glyph_top + r * scale,
-                          px + (bold ? 1 : 0), glyph_top + r * scale + scale - 1,
+                          px + scale - 1 + (bold ? 1 : 0),
+                          glyph_top + r * scale + scale - 1,
                           ink);
             }
         }
@@ -397,68 +402,6 @@ void draw_icon(const char *name, int x, int y, bool ink = true)
             }
         }
     }
-}
-
-// ---------- 状态栏（与主菜单同款） ----------
-bool wifi_connected()
-{
-    char ip[64] = {};
-    return wifi_station_ip_snapshot(ip, sizeof(ip));
-}
-
-void draw_status_bar(const struct tm *local, int battery_percent)
-{
-    char buf[32];
-    const int hh = local ? local->tm_hour : 9;
-    const int mm = local ? local->tm_min : 41;
-    const int year = local ? local->tm_year + 1900 : 2026;
-    const int mon = local ? local->tm_mon + 1 : 11;
-    const int day = local ? local->tm_mday : 24;
-    std::snprintf(buf, sizeof(buf), "%02d:%02d", hh, mm);
-    int cursor = text12(6, 6, buf, 2);
-    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d", year, mon, day);
-    text12(cursor + 8, 10, buf, 1, -1);
-
-    float temperature = 0.0f, humidity = 0.0f;
-    const bool sensor_ok = get_local_sensor_snapshot(&temperature, &humidity,
-                                                     nullptr, nullptr);
-    char tbuf[16], hbuf[16];
-    if (sensor_ok) {
-        std::snprintf(tbuf, sizeof(tbuf), "%.0f°C", temperature);
-        std::snprintf(hbuf, sizeof(hbuf), "%.0f%%", humidity);
-    } else {
-        std::snprintf(tbuf, sizeof(tbuf), "--°C");
-        std::snprintf(hbuf, sizeof(hbuf), "--%%");
-    }
-    for (int i = 0; i < 2; ++i) {
-        const char *icon = i == 0 ? "thermometer_sun_18" : "droplets_18";
-        const char *text = i == 0 ? tbuf : hbuf;
-        const int cx = kIconCx[i];
-        const int group_w = 18 + 2 + text_width12(text);
-        const int sx = cx - group_w / 2;
-        draw_icon(icon, sx, 7);
-        text12(sx + 20, 11, text);
-    }
-    draw_icon(wifi_connected() ? "wifi_18" : "wifi_off_18", kIconCx[2] - 9, 7);
-    draw_icon(pad_state() == PAD_STATE_READY ? "bluetooth_18" : "bluetooth_off_18",
-              kIconCx[3] - 9, 7);
-
-    char pctbuf[12];
-    const int pct = battery_percent < 0 ? 75 : battery_percent;
-    std::snprintf(pctbuf, sizeof(pctbuf), "%d%%", pct);
-    const int group_w = 28 + 3 + text_width12(pctbuf);
-    const int bx = kIconCx[4] - group_w / 2;
-    rect_frame(bx, 10, bx + 24, 22);
-    fill_rect(bx + 25, 14, bx + 27, 18);
-    const int filled = (pct >= 75) ? 4 : (pct >= 50) ? 3 : (pct >= 25) ? 2 : (pct > 0) ? 1 : 0;
-    for (int k = 0; k < 4; ++k) {
-        const int qx = bx + 2 + k * 5;
-        if (k < filled) fill_rect(qx, 12, qx + 3, 20);
-        else rect_frame(qx, 12, qx + 3, 20);
-    }
-    text12(bx + 31, 12, pctbuf);
-
-    fill_rect(0, STATUS_H, W - 1, STATUS_H + 2);
 }
 
 // ---------- 题头 ----------
@@ -1128,12 +1071,12 @@ void draw_5day_panel()
 
 void draw_weather_page(const struct tm *local, int battery_percent)
 {
-    // 中文用卡上全量字库（成都的「都」不在固件内置子集里）。
-    if (!book_font_ready()) (void)book_font_load();
+    // 中文用卡上全量字库（成都的「都」不在固件内置子集里），UI 固定实例 12px。
+    if (!book_font_ui_ready()) (void)book_font_ui_ready();
     refresh_weather_page_data();
 
     fill_rect(0, 0, W - 1, H - 1, false);
-    draw_status_bar(local, battery_percent);
+    status_bar_draw(s_canvas, s_buf, status_bar_system_data(local, battery_percent));
 
     text12(10, TITLE_TOP, "WEATHER 天气预报", 1, 0, true, false);
     char place[64] = {};
@@ -1192,7 +1135,7 @@ void draw_all(const struct tm *local, int battery_percent)
         return;
     }
     fill_rect(0, 0, W - 1, H - 1, false);
-    draw_status_bar(local, battery_percent);
+    status_bar_draw(s_canvas, s_buf, status_bar_system_data(local, battery_percent));
     draw_title();
     draw_time_and_date(local);
     draw_dial(local);
@@ -1220,11 +1163,8 @@ constexpr int DIAL_DIRTY_X1 = DIAL_CX + DIAL_R + 3;
 constexpr int DIAL_DIRTY_Y0 = DIAL_CY - DIAL_R - 3;
 constexpr int DIAL_DIRTY_Y1 = DIAL_CY + DIAL_R + 3;
 
-// 状态栏左上 HH:MM（scale=2），宽约 66px。
-constexpr int STATUS_TIME_X0 = 2;
-constexpr int STATUS_TIME_X1 = 72;
-constexpr int STATUS_TIME_Y0 = 0;
-constexpr int STATUS_TIME_Y1 = STATUS_H - 3;
+// 状态栏左上「HH:MM + 日期」整块：时间 6..66，日期 70..122。
+// 擦除范围必须覆盖到日期的右端，否则分钟局刷会把日期首字切掉一半。
 
 // 秒级重画大字时间：先擦白区域（否则数字只画 1、旧笔画会残留），再画，再标脏。
 void redraw_big_time(const struct tm *local)
@@ -1242,16 +1182,11 @@ void redraw_dial(const struct tm *local)
     invalidate_rect(DIAL_DIRTY_X0, DIAL_DIRTY_Y0, DIAL_DIRTY_X1, DIAL_DIRTY_Y1);
 }
 
-// 分钟级重画状态栏 HH:MM：只擦时间区，不碰右边的日期/电量图标。
+// 分钟级重画状态栏「HH:MM + 日期」：两者是一个整体，必须一起擦一起画，
+// 否则只重画时间会把日期首字切掉（主界面那块是 2..126，不碰右侧温湿度图标区）。
 void redraw_status_time(const struct tm *local)
 {
-    fill_rect(STATUS_TIME_X0, STATUS_TIME_Y0, STATUS_TIME_X1, STATUS_TIME_Y1, false);
-    char buf[16];
-    const int hh = local ? local->tm_hour : 9;
-    const int mm = local ? local->tm_min : 41;
-    std::snprintf(buf, sizeof(buf), "%02d:%02d", hh, mm);
-    text12(6, 6, buf, 2);
-    invalidate_rect(STATUS_TIME_X0, STATUS_TIME_Y0, STATUS_TIME_X1, STATUS_TIME_Y1);
+    status_bar_refresh_clock(s_canvas, s_buf, local);
 }
 
 } // namespace

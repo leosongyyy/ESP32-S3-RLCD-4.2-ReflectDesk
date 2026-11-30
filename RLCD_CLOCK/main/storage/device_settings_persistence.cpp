@@ -15,7 +15,7 @@
 using network_config_nvs::commit_nvs_if_changed;
 using network_config_nvs::ScopedNvsHandle;
 using network_config_nvs::write_changed_nvs_u8;
-using network_page_storage::kPageMaskV6Key;
+using network_page_storage::kPageMaskV7Key;   // 现行布局，新写入一律进 v7
 using network_page_storage::write_work_page_order_nvs;
 
 namespace {
@@ -97,7 +97,7 @@ bool set_work_page_enabled_mask_setting(uint8_t page_mask)
     const uint8_t mask = normalize_work_page_enabled_mask(page_mask);
     if (!save_changed_u8_setting(kNvsActionSavingPageSettings,
                                  kNvsFailureContextPageSettings,
-                                 kPageMaskV6Key,
+                                 kPageMaskV7Key,
                                  mask)) {
         return false;
     }
@@ -107,7 +107,9 @@ bool set_work_page_enabled_mask_setting(uint8_t page_mask)
 
 bool ensure_game_page_enabled_once()
 {
-    constexpr const char *kGamePageMigratedKey = "page_game_mig";
+    // 迁移标记换代：老标记（page_game_mig）是在写错键的那一版里置起来的，
+    // 那些设备上的游戏位已经被 remap 吃掉，换名字让它再跑一次把位补回来。
+    constexpr const char *kGamePageMigratedKey = "page_game_mig2";
     constexpr const char *kNvsActionMigratingGamePage = "migrating game page";
     constexpr const char *kNvsFailureContextGamePage = "game page";
     constexpr uint8_t kGamePageBit =
@@ -143,7 +145,7 @@ bool ensure_game_page_enabled_once()
     }
 
     const uint8_t next = static_cast<uint8_t>(mask | kGamePageBit);
-    err = write_changed_nvs_u8(nvs.get(), err, kPageMaskV6Key, next, &changed);
+    err = write_changed_nvs_u8(nvs.get(), err, kPageMaskV7Key, next, &changed);
     err = write_changed_nvs_u8(nvs.get(), err, kGamePageMigratedKey, 1,
                                &changed);
     err = commit_nvs_if_changed(nvs.get(), err, changed);

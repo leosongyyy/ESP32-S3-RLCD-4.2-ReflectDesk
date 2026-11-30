@@ -46,38 +46,69 @@ const BookMeta *book_store_meta(int index);
 // 书还开着时内部会把打开下标一起搬过去，所以可以在 close() 之前调用。
 int book_store_resort_recent(void);
 
-// 打开第 index 本书并完成排版分页。成功返回 true。
-// 失败原因见 book_store_diagnostic()，可直接上屏。
+// 打开第 index 本书。章节窗口流式：打开时只扫描章节目录（快速），
+// 阅读时按章载入排版渲染，全书不进内存，TXT 不再有 2MB 上限。
+// 成功返回 true，失败原因见 book_store_diagnostic()，可直接上屏。
 bool book_store_open(int index);
 void book_store_close(void);
 bool book_store_is_open(void);
 int book_store_open_index(void);
 
+// 当前章节窗口内的页。
 int book_store_page_count(void);
 int book_store_current_page(void);
-// 跳页，越界夹住。返回是否真的变了。
+// 跳页（当前章节窗口内），越界夹住。返回是否真的变了。
 bool book_store_goto_page(int page);
+// 翻页，自动跨段/跨章。delta>0 后翻，<0 前翻；到全书边界返回 false。
+bool book_store_advance_page(int delta);
+// 全书阅读进度（按字节锚点，0~100）。
+int book_store_percent(void);
 
 // 全屏模式：正文占满 400x300（左右各留 12px），按新宽度重新断行分页，
 // 阅读位置用字节锚点接回去。没开书时只记下模式，下次打开照样生效。
 bool book_store_set_fullscreen(bool on);
 bool book_store_fullscreen(void);
 
-// ---------- 目录 ----------
-// 打开书时按行扫描章节标题（第 X 章/节/回/卷、序章、楔子、Chapter N 等），
-// 记下每条标题所在的页。没有识别到标题时返回 0。
+// ---------- 字库 ----------
+// 扫描 /sdcard/font 下的 FPX1 字库（.bin），刷新内部列表。
+void book_store_refresh_fonts(void);
+// 可用字库数（先 refresh 或进入字体页签时刷新）。
+int book_store_font_count(void);
+// 第 i 个字库的文件名（不含目录）与字号（px）。越界返回 nullptr / 0。
+const char *book_store_font_name(int i);
+int book_store_font_px(int i);
+// 当前生效字库在列表中的下标，找不到返回 -1。
+int book_store_active_font_index(void);
+// 切换字库并按新字号重新断行分页，阅读位置用字节锚点接回去。
+// 需要先打开一本书。成功返回 true。
+bool book_store_select_font(int i);
+
+// ---------- 目录（章节表） ----------
+// 打开书时流式扫描章节标题（第 X 章/节/回/卷、序章、楔子、Chapter N 等），
+// 记录每章的字节区间与标题。没有识别到标题时返回 1（整本作为一章）。
 int book_store_toc_count(void);
-int book_store_toc_page(int i);
+// 第 i 章在全书中的位置（字节百分比 0~100）。
+int book_store_toc_percent(int i);
 // 把第 i 条目录的标题拷进 buf（NUL 结尾），返回字节数。
 int book_store_toc_title(int i, char *buf, int cap);
+// 当前阅读位置在第几章。
+int book_store_current_chapter(void);
+// 跳到第 i 章开头。
+bool book_store_goto_chapter(int i);
 
-// ---------- 书签 ----------
-// 每本书最多 8 个，按页号升序存进 NVS（key 由文件名 hash 生成）。
-bool book_store_is_bookmarked(int page);
+// ---------- 书签（字节锚点） ----------
+// 每本书最多 8 个，存 NVS（key 由文件名 hash 生成，前缀 B）。
+// 书签记录的是字节锚点 + 建书签时那页的首行摘录。
+// 当前页是否有书签。
+bool book_store_is_bookmarked_here(void);
 int book_store_bookmark_count(void);
-// 第 i 个书签的页号（升序），越界返回 -1。
-int book_store_bookmark_page(int i);
-// 切换某页的书签：返回 1 新增、0 移除、-1 已满。
+// 第 i 个书签的摘录文案。
+int book_store_bookmark_label(int i, char *buf, int cap);
+// 跳到第 i 个书签。
+bool book_store_bookmark_goto(int i);
+// 删除第 i 个书签（不动阅读位置）。
+bool book_store_bookmark_remove(int i);
+// 在当前页加/删书签：返回 1 新增、0 移除、-1 已满。
 int book_store_toggle_bookmark(int page);
 
 // 取第 page 页的行，最多 max_lines 行。
@@ -98,6 +129,8 @@ int book_store_open_progress(void);
 uint32_t book_store_reading_seconds(int index);
 // 把一段阅读时长累加到第 index 本书。seconds <= 0 时忽略。
 void book_store_add_reading_seconds(int index, int seconds);
+// 今天累计阅读秒数（跨天自动归零），供主菜单阅读卡显示。
+uint32_t book_store_today_reading_seconds(void);
 
 // 最近一次失败原因，中文，可直接上屏。
 const char *book_store_diagnostic(void);

@@ -10,7 +10,6 @@
 #include "ui_clock_surface_objects.h"
 #include "ui_game.h"
 #include "ui_progress.h"
-#include "ui_setup_status.h"
 #include "ui_status_refresh_policy.h"
 #include "ui_time_calendar.h"
 #include "ui_widgets.h"
@@ -64,8 +63,8 @@ lv_obj_t *build_work_page_root(int page)
 }
 
 static_assert(kFallbackWorkPage == kWorkPageWeatherClock, "special-mode fallback page must remain weather clock");
-static_assert(kAuxPageRootCount == 6,
-              "auxiliary roots are info, network diagnostics, settings, main menu and pomodoro");
+static_assert(kAuxPageRootCount == 7,
+              "auxiliary roots are info, network diagnostics, settings, main menu, pomodoro, reading and music");
 static_assert(kPageRootW > 0 && kPageRootH > 0, "page root size must be positive");
 static_assert(kLowerPanelObjectCapacity > 0, "lower panel object storage must not be empty");
 } // namespace
@@ -167,7 +166,8 @@ void show_page(lv_obj_t *page)
 
 lv_obj_t *active_work_page_root()
 {
-    if (battery_low_mode_load() || setup_portal_active_load()) {
+    // 配网改成弹窗后不再强制回天气钟；只有低电量模式才用兜底页。
+    if (battery_low_mode_load()) {
         active_work_page_store(kFallbackWorkPage);
         return build_work_page_root(kFallbackWorkPage);
     }
@@ -227,20 +227,23 @@ void clear_lower_panel_object_refs()
 
 void apply_clock_mode_visibility(bool setup_active, bool low_battery_mode)
 {
+    // 配网已经改成叠在 lv_layer_top() 上的弹窗（ui_setup_dialog），
+    // 不再隐藏时钟页内容，所以这里只剩低电量模式的显隐。
+    // 参数保留是为了不动所有调用点。
+    (void)setup_active;
     const ClockHeaderObjectRefs &header = clock_header_object_refs();
     const ClockSurfaceObjectRefs &surface = clock_surface_object_refs();
     const bool low = low_battery_mode;
-    set_obj_visible(surface.second_canvas, !low && !setup_active);
+    set_obj_visible(surface.second_canvas, !low);
     set_work_page_day_progress_visible(kWorkPageWeatherClock, !low);
-    set_obj_visible(surface.second_progress_canvas, !low && !setup_active);
+    set_obj_visible(surface.second_progress_canvas, !low);
     set_obj_visible(surface.low_battery_icon_canvas, low);
-    set_lower_panel_visible(!setup_active && !low);
-    set_setup_status_panel_visible(setup_active && !low);
-    // 「时间与日历」整屏覆盖层：配网和低电量模式都要让位。
-    set_time_calendar_visible(!setup_active && !low);
-    set_obj_visible(surface.panel_separator_a, !setup_active || low);
-    set_obj_visible(surface.panel_separator_b, !setup_active || low);
-    if (low || setup_active) {
+    set_lower_panel_visible(!low);
+    // 「时间与日历」整屏覆盖层：只有低电量模式让她让位。
+    set_time_calendar_visible(!low);
+    set_obj_visible(surface.panel_separator_a, !low);
+    set_obj_visible(surface.panel_separator_b, !low);
+    if (low) {
         set_obj_visible(header.alert_pill, false);
         set_obj_visible(header.chime_status_icon_canvas, false);
         set_obj_visible(header.wifi_status_icon_canvas, false);

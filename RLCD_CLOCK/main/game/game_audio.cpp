@@ -303,6 +303,10 @@ static_assert(kPercentPerStep * kVolumeStepCount == 100,
               "top volume step must map to exactly 100%");
 static_assert(kDefaultVolumeStep >= 0 && kDefaultVolumeStep <= kVolumeStepCount,
               "default volume step must be within [0, step count]");
+
+// 抢播放门前等后台音乐收尾的上限；游戏开局前多等这几十毫秒，
+// 换来的是一整局都有声音（门被音乐占着时游戏只能静音跑）。
+constexpr uint32_t kBackgroundYieldTimeoutMs = 800;
 } // namespace
 
 bool game_audio_start(void)
@@ -310,6 +314,8 @@ bool game_audio_start(void)
     if (s_active.load(std::memory_order_acquire)) {
         return true;
     }
+    // 后台播放的音乐占着播放门和 CodecPort，先请它收尾，否则这一局静音。
+    (void)audio_yield_background_playback(kBackgroundYieldTimeoutMs);
     // 与提示音（整点/番茄钟完成/闹铃/设置试听）互斥：门被占说明正在放
     // 提示音，本次游戏静音运行；反之游戏期间提示音也会被门挡掉。
     // （team-lead 已确认接受该副作用。）

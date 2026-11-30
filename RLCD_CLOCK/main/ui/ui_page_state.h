@@ -12,6 +12,7 @@ enum class AuxiliaryPage {
     kMainMenu,
     kPomodoro,
     kReading,   // 阅读模块（书库 + 正文，共用一张 canvas）
+    kMusic,     // 音乐页（静态展示）
     kCount,
 };
 

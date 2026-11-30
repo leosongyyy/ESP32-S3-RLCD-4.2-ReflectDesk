@@ -9,19 +9,19 @@ int main()
         static_cast<SettingsConfirmation>(99);
 
     settings_confirmation_clear_all();
-    assert(!settings_confirmation_pending(SettingsConfirmation::kFactoryReset));
+    assert(!settings_confirmation_pending(SettingsConfirmation::kSetupPortal));
     assert(!settings_confirmation_pending(SettingsConfirmation::kOfflineDisable));
     assert(!settings_confirmation_pending(SettingsConfirmation::kWeatherCityClear));
 
-    settings_confirmation_request(SettingsConfirmation::kFactoryReset);
+    settings_confirmation_request(SettingsConfirmation::kSetupPortal);
     settings_confirmation_request(SettingsConfirmation::kOfflineDisable);
     settings_confirmation_request(SettingsConfirmation::kWeatherCityClear);
-    assert(settings_confirmation_pending(SettingsConfirmation::kFactoryReset));
+    assert(settings_confirmation_pending(SettingsConfirmation::kSetupPortal));
     assert(settings_confirmation_pending(SettingsConfirmation::kOfflineDisable));
     assert(settings_confirmation_pending(SettingsConfirmation::kWeatherCityClear));
 
     settings_confirmation_clear(SettingsConfirmation::kOfflineDisable);
-    assert(settings_confirmation_pending(SettingsConfirmation::kFactoryReset));
+    assert(settings_confirmation_pending(SettingsConfirmation::kSetupPortal));
     assert(!settings_confirmation_pending(SettingsConfirmation::kOfflineDisable));
     assert(settings_confirmation_pending(SettingsConfirmation::kWeatherCityClear));
 
@@ -30,7 +30,7 @@ int main()
     assert(!settings_confirmation_pending(kInvalidConfirmation));
 
     settings_confirmation_clear_all();
-    assert(!settings_confirmation_pending(SettingsConfirmation::kFactoryReset));
+    assert(!settings_confirmation_pending(SettingsConfirmation::kSetupPortal));
     assert(!settings_confirmation_pending(SettingsConfirmation::kOfflineDisable));
     assert(!settings_confirmation_pending(SettingsConfirmation::kWeatherCityClear));
     return 0;

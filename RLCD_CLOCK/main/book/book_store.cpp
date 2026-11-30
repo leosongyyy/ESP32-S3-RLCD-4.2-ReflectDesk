@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -39,8 +40,7 @@ constexpr const char *kBookDir = "/sdcard/book";
 constexpr const char *kFontDir = "/sdcard/font";
 constexpr const char *kNvsNamespace = "reading";
 
-constexpr size_t kMaxFileBytes = 2 * 1024 * 1024;  // TXT 单本上限，转码后约 3MB
-constexpr size_t kMaxEpubText = 4 * 1024 * 1024;   // epub 纯文字上限（PSRAM 充足，装得下大部头）
+constexpr size_t kMaxEpubText = 4 * 1024 * 1024;   // epub 纯文字上限
 constexpr int kPageMaxLines = 9;
 constexpr int kPageMaxHeight = 168;
 constexpr int kLinePitch = 17;
@@ -65,39 +65,69 @@ char s_cur_file[128] = {};
 
 SemaphoreHandle_t s_lock = nullptr;
 
+// ---------- 章节窗口流式模型 ----------
+// 书不再整本进 PSRAM。打开时先做一次「章节扫描」：流式解码整个文件、
+// 找出所有章节标题行（第X章/序章/Chapter N…），只记每章的字节区间和标题。
+// 阅读时按章载入窗口（超大章再按 kRawChunk 切片），窗口内断行分页渲染。
+// 单本 TXT 不再有 2MB 上限，5MB 的书也能开，内存峰值 = 窗口 + 行表/页表 +
+// 两个字库实例。epub 例外：解出的纯文字（≤4MB）常驻，段直接指向它。
+constexpr size_t kWinBytes = 192 * 1024;   // 窗口解码缓冲上限（UTF-8 字节）
+constexpr size_t kRawChunk = 128 * 1024;   // TXT 每段读入的原始字节预算
+constexpr int kMaxChapters = 600;
+
 // 当前打开的书。
 struct Line {
-    uint32_t off;   // 在 s_text 里的字节偏移
+    uint32_t off;   // 在窗口 s_win 里的字节偏移
     uint16_t len;   // 字节长度，不含换行
     uint16_t gap;   // 该行之后是否留段距
 };
 
-uint8_t *s_text = nullptr;
-size_t s_text_len = 0;
+// 窗口：一段已解码成 UTF-8 的正文。epub 时 s_win 直接指向 s_epub 内部，
+// 不拥有内存；TXT 时指向解码缓冲。
+uint8_t *s_win = nullptr;
+size_t s_win_len = 0;
+bool s_win_owned = false;
+uint8_t *s_raw = nullptr;          // TXT 原始字节读缓冲（与窗口同生命周期）
+size_t s_raw_cap = 0;
+// 段（segment）= 一章，或超大章的一个切片。
+uint32_t s_seg_off = 0;            // 段起始的全局字节偏移
+uint32_t s_seg_end = 0;            // 段结束的全局字节偏移
+int s_seg_chap = -1;               // 段所属章节下标
+int s_seg_index = 0;               // 段在章节内的切片序号
 Line *s_lines = nullptr;
 int s_line_count = 0;
 int s_line_cap = 0;
-uint16_t *s_page_first = nullptr;
+uint32_t *s_page_first = nullptr;  // 每页首行的行号（行数可超 65535，用 32 位）
 int s_page_count = 0;
 int s_page_cap = 0;
 int s_open_index = -1;
-int s_page = 0;
+int s_page = 0;                    // 页号，段内 0 起
 
-// 目录条目：标题是 s_text 里的一段（off/len），page 是它所在的页码。
-struct TocEntry {
-    uint32_t off;
-    uint16_t len;
-    uint16_t page;
+// epub 解出的纯文字，开书期间常驻。
+uint8_t *s_epub = nullptr;
+size_t s_epub_len = 0;
+
+// 章节表：打开书时扫描生成。
+struct Chapter {
+    uint32_t off;          // 全局起始字节（TXT 文件偏移 / epub 解码偏移）
+    uint32_t end;          // 全局结束字节（= 下一章起始）
+    char title[48];        // 标题（UTF-8，截断在字符边界）
 };
-constexpr int kMaxToc = 600;
-TocEntry *s_toc = nullptr;
-int s_toc_count = 0;
-int s_toc_cap = 0;
+Chapter *s_chaps = nullptr;
+int s_chap_count = 0;
+int s_chap_cap = 0;
+uint32_t s_book_size = 0;  // 全书字节数（TXT 文件大小 / epub 解码后长度）
+bool s_is_epub = false;
+char s_book_path[512] = {};
 
-// 书签：页号升序，kNoBookmark 表示空槽。
+// 书签：字节锚点 + 建书签时那页的首行摘录（显示用）。
+struct Bookmark {
+    uint32_t anchor;       // 该页首行的全局字节偏移
+    char text[56];         // 首行摘录，NUL 结尾
+};
 constexpr int kMaxBookmarks = 8;
-constexpr uint16_t kNoBookmark = 0xFFFF;
-uint16_t s_bookmarks[kMaxBookmarks] = {};
+constexpr uint32_t kNoBookmark = 0xFFFFFFFFu;
+Bookmark s_bookmarks[kMaxBookmarks] = {};
 int s_bookmark_count = 0;
 
 void set_diag(const char *text)
@@ -258,15 +288,20 @@ uint32_t gb2312_to_cp(uint8_t b1, uint8_t b2)
     return v ? v : 0xFFFD;
 }
 
-// ---------- 读卡 + 转码（流式） ----------
-// 整读再整转是串行的：1.4MB 的书读卡约 1.2s、转码约 0.5s。
-// 改成 64KB 分块边读边转，两段重叠，总耗时接近较慢的那一段。
-constexpr size_t kReadChunk = 64 * 1024;
-
+// ---------- 流式解码 + 章节窗口 ----------
+// （is_chapter_head / chapter_prefix_skip / ws_bytes 定义在下方排版与目录区）
+bool is_chapter_head(const uint8_t *p, int n, bool gap);
+int chapter_prefix_skip(const uint8_t *p, int n);
+int ws_bytes(const uint8_t *p, int pos, int n);
+// 逐码点迭代器：TXT 后端从文件流式读（UTF-8 / UTF-16 / GBK 自动识别），
+// epub 后端直接迭代内存里的 UTF-8 纯文字。每个码点都带全局字节偏移
+// （TXT = 文件偏移，epub = 解码缓冲偏移），章节扫描和窗口解码共用，
+// 段边界永远对齐在完整字符上，绝不劈开半个字符。
 enum class SrcEnc { kUtf8, kUtf16le, kUtf16be, kGbk };
 
+constexpr size_t kStreamRaw = 32 * 1024;
+
 // 只看首块判编码：BOM 优先，其次按 UTF-8 合法性嗅探，兜底 GBK。
-// 首块 64KB 里一般已经有正文，纯 ASCII 开头、后面才出现中文的书极少。
 SrcEnc detect_enc(const uint8_t *head, size_t n, size_t *skip)
 {
     *skip = 0;
@@ -285,135 +320,259 @@ SrcEnc detect_enc(const uint8_t *head, size_t n, size_t *skip)
     return looks_utf8(head, n) ? SrcEnc::kUtf8 : SrcEnc::kGbk;
 }
 
-// 从已打开的 FILE 流式读入并转成 UTF-8，结果在 PSRAM。失败返回 nullptr。
-uint8_t *load_text_stream(FILE *f, size_t file_size, size_t *out_len,
-                          const char **out_enc)
+// 从原始字节流解出一个码点。返回消耗字节数；*produced=false 表示本次
+// 无输出（UTF-16 高代理已暂存）；返回 0 且 *produced=false 表示数据不足。
+// force=true 时不再等更多数据，尾部残缺字符按替代符吞掉。
+int decode_stream_one(const uint8_t *p, size_t avail, SrcEnc enc, int *hi,
+                      uint32_t *cp, bool *produced, bool force)
 {
-    // GBK/GB2312 与 UTF-16 都是 2 字节转 3 字节，最坏 1.5 倍。
-    const size_t cap = file_size + file_size / 2 + 64;
-    auto *dst = static_cast<uint8_t *>(
-        heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!dst) {
-        set_diag("内存不足，无法载入这本书");
-        return nullptr;
-    }
-    auto *buf = static_cast<uint8_t *>(
-        heap_caps_malloc(kReadChunk + 8, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!buf) {
-        heap_caps_free(dst);
-        set_diag("内存不足，无法载入这本书");
-        return nullptr;
-    }
-
-    size_t avail = std::fread(buf, 1, kReadChunk, f);
-    if (avail == 0) {
-        heap_caps_free(buf);
-        heap_caps_free(dst);
-        set_diag("读取文件失败");
-        return nullptr;
-    }
-
-    size_t skip = 0;
-    const SrcEnc enc = detect_enc(buf, avail, &skip);
-    if (enc == SrcEnc::kUtf8) *out_enc = skip ? "UTF-8 BOM" : "UTF-8";
-    else if (enc == SrcEnc::kUtf16le) *out_enc = "UTF-16LE";
-    else if (enc == SrcEnc::kUtf16be) *out_enc = "UTF-16BE";
-    else *out_enc = "GB2312/GBK";
-
-    size_t o = 0;
-    bool eof = false;
-    for (;;) {
-        if (avail > skip) {
-            // limit 是本轮可安全处理的边界；块尾若压着半个字符，留到下一块。
-            size_t limit = avail;
-            if (!eof) {
-                if (enc == SrcEnc::kGbk) {
-                    if (buf[limit - 1] >= 0x80) --limit;   // 双字节首字节，收尾待续
-                } else if (enc != SrcEnc::kUtf8) {
-                    limit &= ~static_cast<size_t>(1);      // UTF-16 半个码元
-                }
-            }
-            if (limit < skip) limit = skip;
-            size_t consumed = limit;
-
-            if (enc == SrcEnc::kUtf8) {
-                // UTF-8 直通：块边界截断也不影响，下一块接着拷即可。
-                const size_t n = limit - skip;
-                if (o + n + 1 <= cap) {
-                    std::memcpy(dst + o, buf + skip, n);
-                    o += n;
-                }
-            } else if (enc == SrcEnc::kGbk) {
-                // GB2312 区转换；扩展区落在表外，输出全角问号占位。
-                size_t i = skip;
-                while (i < limit) {
-                    const uint8_t c = buf[i];
-                    uint32_t cp;
-                    if (c < 0x80) {
-                        cp = c;
-                        ++i;
-                    } else if (i + 1 < limit) {
-                        cp = gb2312_to_cp(c, buf[i + 1]);
-                        i += 2;
-                    } else {
-                        cp = 0xFFFD;
-                        ++i;
-                    }
-                    if (o + 4 > cap) break;
-                    o += encode_utf8(dst + o, cp);
-                }
-            } else {
-                size_t i = skip;
-                while (i + 1 < limit) {
-                    uint32_t u = enc == SrcEnc::kUtf16le
-                                     ? (static_cast<uint32_t>(buf[i]) |
-                                        (static_cast<uint32_t>(buf[i + 1]) << 8))
-                                     : ((static_cast<uint32_t>(buf[i]) << 8) |
-                                        static_cast<uint32_t>(buf[i + 1]));
-                    i += 2;
-                    if (u >= 0xD800 && u <= 0xDBFF) {
-                        if (i + 1 < limit) {
-                            const uint32_t lo =
-                                enc == SrcEnc::kUtf16le
-                                    ? (static_cast<uint32_t>(buf[i]) |
-                                       (static_cast<uint32_t>(buf[i + 1]) << 8))
-                                    : ((static_cast<uint32_t>(buf[i]) << 8) |
-                                       static_cast<uint32_t>(buf[i + 1]));
-                            if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                                u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
-                                i += 2;
-                            }
-                        } else if (!eof) {
-                            i -= 2;          // 代理对跨块，整对留到下一块
-                            consumed = i;
-                            break;
-                        }
-                    }
-                    if (o + 4 > cap) break;
-                    o += encode_utf8(dst + o, u);
-                }
-            }
-
-            const size_t left = avail - consumed;
-            if (left) std::memmove(buf, buf + consumed, left);
-            avail = left;
-            skip = 0;
+    *produced = false;
+    if (avail == 0) return 0;
+    if (enc == SrcEnc::kGbk) {
+        const uint8_t c = p[0];
+        if (c < 0x80) { *cp = c; *produced = true; return 1; }
+        if (avail < 2) {
+            if (!force) return 0;
+            *cp = 0xFFFD; *produced = true; return 1;
         }
+        *cp = gb2312_to_cp(c, p[1]);
+        *produced = true;
+        return 2;
+    }
+    if (enc == SrcEnc::kUtf16le || enc == SrcEnc::kUtf16be) {
+        const auto pair = [enc](const uint8_t *q) -> uint32_t {
+            return enc == SrcEnc::kUtf16le
+                       ? (static_cast<uint32_t>(q[0]) |
+                          (static_cast<uint32_t>(q[1]) << 8))
+                       : ((static_cast<uint32_t>(q[0]) << 8) |
+                          static_cast<uint32_t>(q[1]));
+        };
+        if (*hi >= 0) {
+            // 上一轮暂存了高代理，这一对应是低代理。
+            if (avail < 2) {
+                if (!force) return 0;
+                *cp = 0xFFFD; *produced = true; *hi = -1; return avail;
+            }
+            const uint32_t lo = pair(p);
+            const int h = *hi;
+            *hi = -1;
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                *cp = 0x10000u + (static_cast<uint32_t>(h - 0xD800) << 10) +
+                      (lo - 0xDC00);
+                *produced = true;
+                return 2;
+            }
+            // 孤立高代理：吐替代符，当前 pair 不消耗，下一轮正常处理。
+            *cp = 0xFFFD; *produced = true;
+            return 0;
+        }
+        if (avail < 2) {
+            if (!force) return 0;
+            *cp = 0xFFFD; *produced = true; return avail;
+        }
+        const uint32_t u = pair(p);
+        if (u >= 0xD800 && u <= 0xDBFF) {
+            *hi = static_cast<int>(u);
+            return 2;   // 暂存，无输出
+        }
+        *cp = (u >= 0xDC00 && u <= 0xDFFF) ? 0xFFFD : u;   // 孤立低代理
+        *produced = true;
+        return 2;
+    }
+    // UTF-8
+    const uint8_t c = p[0];
+    if (c < 0x80) { *cp = c; *produced = true; return 1; }
+    int n = 1;
+    if ((c & 0xE0) == 0xC0) n = 2;
+    else if ((c & 0xF0) == 0xE0) n = 3;
+    else if ((c & 0xF8) == 0xF0) n = 4;
+    if (n == 1) { *cp = 0xFFFD; *produced = true; return 1; }   // 非法首字节
+    for (int i = 1; i < n; ++i) {
+        if (static_cast<size_t>(i) >= avail) {
+            if (!force) return 0;   // 尾部不完整，等更多数据
+            *cp = 0xFFFD; *produced = true; return avail;
+        }
+        if ((p[i] & 0xC0) != 0x80) { *cp = 0xFFFD; *produced = true; return 1; }
+    }
+    uint32_t v = c & (n == 2 ? 0x1Fu : n == 3 ? 0x0Fu : 0x07u);
+    for (int i = 1; i < n; ++i) v = (v << 6) | (p[i] & 0x3Fu);
+    *cp = v;
+    *produced = true;
+    return n;
+}
 
-        if (eof) break;
-        const size_t got = std::fread(buf + avail, 1, kReadChunk, f);
-        if (got == 0) {
-            eof = true;      // 再走一轮把剩余数据（不再收尾）处理完
+struct StreamIt {
+    // TXT 后端
+    FILE *f = nullptr;
+    // 内存后端（epub 已解码文本）
+    const uint8_t *mem = nullptr;
+    size_t mem_len = 0;
+    // 滑动缓冲（TXT 用；mem 后端直接指向内存，不拷贝）
+    uint8_t *buf = nullptr;
+    size_t buf_cap = 0;
+    size_t ip = 0, end_ = 0;
+    uint32_t buf_base = 0;      // buf[0] 对应的全局偏移
+    // 解码状态
+    SrcEnc enc = SrcEnc::kUtf8;
+    bool enc_known = false;
+    const char *enc_name = "UTF-8";
+    int hi = -1;
+    uint32_t src = 0;           // 下一个码点的全局偏移
+};
+
+// 补充数据。返回是否拿到了新数据（mem 后端恒 false）。
+bool it_refill(StreamIt &it)
+{
+    if (it.mem) return false;
+    if (it.ip > 0) {
+        const size_t tail = it.end_ - it.ip;
+        if (tail) std::memmove(it.buf, it.buf + it.ip, tail);
+        it.buf_base += it.ip;
+        it.end_ = tail;
+        it.ip = 0;
+    }
+    if (it.end_ >= it.buf_cap) return true;   // 缓冲还满着，不用读
+    const size_t got = std::fread(it.buf + it.end_, 1, it.buf_cap - it.end_, it.f);
+    it.end_ += got;
+    return got > 0;
+}
+
+// 迭代下一个码点。EOF 返回 false；尾部残缺字符按替代符吐出。
+bool it_next(StreamIt &it, uint32_t *out_cp)
+{
+    for (;;) {
+        if (!it.enc_known) {
+            // 嗅探编码：BOM 最长 3 字节，凑 4 字节再判。
+            while ((it.end_ - it.ip) < 4 && it_refill(it)) {}
+            if (it.end_ == it.ip) return false;
+            size_t skip = 0;
+            it.enc = detect_enc(it.buf + it.ip, it.end_ - it.ip, &skip);
+            it.ip += skip;
+            it.enc_known = true;
+            it.enc_name = it.enc == SrcEnc::kUtf8
+                              ? (skip ? "UTF-8 BOM" : "UTF-8")
+                              : it.enc == SrcEnc::kUtf16le ? "UTF-16LE"
+                              : it.enc == SrcEnc::kUtf16be ? "UTF-16BE"
+                                                           : "GB2312/GBK";
+        }
+        if (it.ip >= it.end_ && !it_refill(it)) return false;   // 流结束
+
+        uint32_t cp = 0;
+        bool produced = false;
+        int used = decode_stream_one(it.buf + it.ip, it.end_ - it.ip, it.enc,
+                                     &it.hi, &cp, &produced, false);
+        if (used == 0 && !produced) {
+            // 数据不足：补充后再试；已到 EOF 就强吐替代符吞掉残余。
+            if (it_refill(it)) continue;
+            if (it.ip >= it.end_) return false;
+            used = decode_stream_one(it.buf + it.ip, it.end_ - it.ip, it.enc,
+                                     &it.hi, &cp, &produced, true);
+            if (used <= 0) { it.ip = it.end_; continue; }
+        }
+        const uint32_t off = it.buf_base + it.ip;
+        it.ip += used;
+        if (produced) {
+            it.src = off;
+            *out_cp = cp;
+            return true;
+        }
+        // 高代理暂存，无输出，继续。
+    }
+}
+
+// 用迭代器扫描章节标题，填充 s_chaps。扫完调用方负责关文件/收尾。
+void scan_chapters_run(StreamIt &it)
+{
+    s_chap_count = 0;
+    const auto ensure_cap = [](int need) {
+        if (need <= s_chap_cap) return true;
+        int cap = s_chap_cap ? s_chap_cap : 64;
+        while (cap < need) cap *= 2;
+        if (cap > kMaxChapters) cap = kMaxChapters;
+        auto *p = static_cast<Chapter *>(heap_caps_realloc(
+            s_chaps, sizeof(Chapter) * static_cast<size_t>(cap),
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!p) return false;
+        s_chaps = p;
+        s_chap_cap = cap;
+        return true;
+    };
+    if (!ensure_cap(64)) { set_diag("章节表内存不足"); return; }
+
+    // 两个标题是否同一章（忽略空白差异）：书前目录页列出的标题会和正文
+    // 真标题重复，后出现的（页码靠后）覆盖前面的，与旧版 build_toc 一致。
+    const auto same_title = [](const char *a, const uint8_t *b, int blen) {
+        int ia = 0, ib = 0;
+        const int alen = static_cast<int>(std::strlen(a));
+        for (;;) {
+            while (ia < alen && (a[ia] == ' ' || a[ia] == '\t')) ++ia;
+            int w = ws_bytes(b, ib, blen);
+            while (w) { ib += w; w = ws_bytes(b, ib, blen); }
+            if (ia >= alen || ib >= blen) return ia >= alen && ib >= blen;
+            if (static_cast<uint8_t>(a[ia]) != b[ib]) return false;
+            ++ia; ++ib;
+        }
+    };
+
+    uint32_t line_start = 0;
+    uint8_t line[256];
+    int ll = 0;
+    uint32_t cp;
+    while (it_next(it, &cp)) {
+        if (cp == '\r') continue;
+        if (cp == '\n') {
+            if (ll > 0 && is_chapter_head(line, ll, true)) {
+                // 去掉行首装饰符（§ ※ ★…），目录标题显示「第一章 …」。
+                const int skip = chapter_prefix_skip(line, ll);
+                const uint8_t *t = line + skip;
+                int tlen = ll - skip;
+                if (tlen > static_cast<int>(sizeof(Chapter::title)) - 1) {
+                    tlen = sizeof(Chapter::title) - 1;
+                    while (tlen > 0 && (t[tlen] & 0xC0) == 0x80) --tlen;
+                }
+                int dup = -1;
+                for (int k = 0; k < s_chap_count; ++k) {
+                    if (same_title(s_chaps[k].title, t, tlen)) { dup = k; break; }
+                }
+                if (dup >= 0) {
+                    s_chaps[dup].off = line_start;
+                    std::memcpy(s_chaps[dup].title, t, static_cast<size_t>(tlen));
+                    s_chaps[dup].title[tlen] = '\0';
+                } else if (s_chap_count < s_chap_cap &&
+                           ensure_cap(s_chap_count + 1)) {
+                    Chapter &c = s_chaps[s_chap_count++];
+                    c.off = line_start;
+                    std::memcpy(c.title, t, static_cast<size_t>(tlen));
+                    c.title[tlen] = '\0';
+                    c.end = 0;
+                }
+            }
+            ll = 0;
+            line_start = it.src;   // 下一行首的全局偏移
             continue;
         }
-        avail += got;
+        if (cp != '\t' && ll < static_cast<int>(sizeof(line)) - 4) {
+            ll += encode_utf8(line + ll, cp);
+        }
     }
 
-    heap_caps_free(buf);
-    dst[o] = '\0';
-    *out_len = o;
-    return dst;
+    // 首章前的序言/版权页并入第 0 章；没扫到任何标题就整本一章。
+    if (s_chap_count == 0 || s_chaps[0].off > 0) {
+        if (ensure_cap(s_chap_count + 1) && s_chap_count < s_chap_cap) {
+            for (int i = s_chap_count; i > 0; --i) s_chaps[i] = s_chaps[i - 1];
+            s_chaps[0].off = 0;
+            s_chaps[0].title[0] = '\0';
+            ++s_chap_count;
+        }
+    }
+    for (int i = 0; i < s_chap_count; ++i) {
+        s_chaps[i].end = (i + 1 < s_chap_count) ? s_chaps[i + 1].off
+                                                : it.src;
+    }
+    ESP_LOGI(kTag, "chapters: %d (enc=%s)", s_chap_count, it.enc_name);
 }
+
+// __NEW_STREAM_CODE__
 
 // ---------- 排版 ----------
 
@@ -493,11 +652,10 @@ void push_line(uint32_t off, uint32_t len, bool gap)
                                    static_cast<uint16_t>(gap ? 1 : 0)};
 }
 
-// 每页行数上限：普通模式沿用字库给的 12 行（9 行是 16px 回退），
-// 全屏按可用高度直接算，12px 行距下能到 21 行。
+// 每页行数上限：按可用高度直接算。12px 行距 13 时普通模式 168px 放 12 行，
+// 16px 回退行距 17 放 9 行，换更大字号的字库后行数自动跟着变。
 int layout_max_lines()
 {
-    if (!s_full) return book_font_max_lines();
     const int pitch = book_font_line_pitch();
     const int n = s_page_max_h / pitch;
     return n < 1 ? 1 : n;
@@ -507,11 +665,10 @@ bool layout_text()
 {
     s_line_count = 0;
     // 320px 宽、12px 字，一行约 26 个全角字（78 字节），按 len/48 估上界；
-    // 短行多时 push_line 会按需翻倍。原来按 len/16 估，虚高约 5 倍，
-    // 2.1MB 的文本要预留 2MB 行表，是打开大书失败的直接原因。
-    if (!ensure_line_cap(static_cast<int>(s_text_len / 48) + 512)) return false;
-    const uint8_t *text = s_text;
-    const uint8_t *end = text + s_text_len;
+    // 短行多时 push_line 会按需翻倍。
+    if (!ensure_line_cap(static_cast<int>(s_win_len / 48) + 512)) return false;
+    const uint8_t *text = s_win;
+    const uint8_t *end = text + s_win_len;
     const uint8_t *p = text;
     const uint8_t *line_start = text;
     const uint8_t *last_space = nullptr;
@@ -593,11 +750,17 @@ bool layout_text()
         return false;
     }
 
-    // 分页：一页至少 8 行，页数上界按行数/8 估，避免按 /2 虚高 6 倍。
-    const int need = s_line_count / 8 + 8;
+    // 分页容量：一页最少能放几行由行高决定——大字号时一行 21~31px，
+    // 168px 普通页只装得下 6 行甚至 5 行，老的「行数/8」上界会低估页数，
+    // 页表越界写直接砸坏堆（20px 字体开书必崩的根因），这里按实际行高算。
+    const int pg_pitch = book_font_line_pitch();
+    const int pg_gap = book_font_gap_pitch();
+    int min_page_lines = s_page_max_h / (pg_pitch + pg_gap);
+    if (min_page_lines < 1) min_page_lines = 1;
+    const int need = s_line_count / min_page_lines + 4;
     if (need > s_page_cap) {
-        auto *p2 = static_cast<uint16_t *>(heap_caps_realloc(
-            s_page_first, sizeof(uint16_t) * need,
+        auto *p2 = static_cast<uint32_t *>(heap_caps_realloc(
+            s_page_first, sizeof(uint32_t) * static_cast<size_t>(need),
             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         if (!p2) {
             set_diag("页表内存不足");
@@ -615,7 +778,7 @@ bool layout_text()
     for (int i = 0; i < s_line_count; ++i) {
         const int add = pitch + (s_lines[i].gap ? gap : 0);
         if (lines > 0 && (lines >= max_lines || h + add > s_page_max_h)) {
-            s_page_first[s_page_count++] = static_cast<uint16_t>(i);
+            s_page_first[s_page_count++] = static_cast<uint32_t>(i);
             h = 0;
             lines = 0;
         }
@@ -759,24 +922,6 @@ int line_at_or_before(uint32_t off)
     return ans;
 }
 
-bool ensure_toc_cap(int need)
-{
-    if (need <= s_toc_cap) return true;
-    int cap = s_toc_cap ? s_toc_cap : 64;
-    while (cap < need) cap *= 2;
-    if (cap > kMaxToc) cap = kMaxToc;
-    auto *p = static_cast<TocEntry *>(heap_caps_realloc(
-        s_toc, sizeof(TocEntry) * static_cast<size_t>(cap),
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!p) {
-        ESP_LOGW(kTag, "toc alloc failed: cap=%d", cap);
-        return false;
-    }
-    s_toc = p;
-    s_toc_cap = cap;
-    return true;
-}
-
 // pos 处是空白字符就返回其字节数，否则 0。忽略半角/全角空格差异用于目录去重。
 int ws_bytes(const uint8_t *p, int pos, int n)
 {
@@ -787,56 +932,8 @@ int ws_bytes(const uint8_t *p, int pos, int n)
     return 0;
 }
 
-// 两个目录标题是否同一章，忽略空白（「第二章 台 球」与「第二章 台　球」算同一章）。
-bool toc_title_equal(const TocEntry &a, const TocEntry &b)
-{
-    const uint8_t *pa = s_text + a.off, *pb = s_text + b.off;
-    int ia = 0, ib = 0;
-    for (;;) {
-        int w = ws_bytes(pa, ia, a.len); while (w) { ia += w; w = ws_bytes(pa, ia, a.len); }
-        w = ws_bytes(pb, ib, b.len);     while (w) { ib += w; w = ws_bytes(pb, ib, b.len); }
-        if (ia >= a.len || ib >= b.len) return ia >= a.len && ib >= b.len;
-        if (pa[ia] != pb[ib]) return false;
-        ++ia; ++ib;
-    }
-}
-
-void build_toc()
-{
-    s_toc_count = 0;
-    if (s_line_count <= 0) return;
-    for (int i = 0; i < s_line_count && s_toc_count < kMaxToc; ++i) {
-        const Line &ln = s_lines[i];
-        if (!ln.gap) continue;
-        const uint8_t *p = s_text + ln.off;
-        if (!is_chapter_head(p, ln.len, ln.gap != 0)) continue;
-        // 去掉行首装饰符，让目录标题显示「第一章 ……」而不是「§§第一章 ……」。
-        const int skip = chapter_prefix_skip(p, ln.len);
-        TocEntry ne{ln.off + static_cast<uint32_t>(skip),
-                    static_cast<uint16_t>(ln.len - skip),
-                    static_cast<uint16_t>(page_of_line(i))};
-        // 书前目录页里的章节列表也会被识别成标题，与正文真标题重复。
-        // 按标题去重，扫描按行顺序走，后出现的页码更大，直接覆盖保留正文那条。
-        int dup = -1;
-        for (int k = 0; k < s_toc_count; ++k) {
-            if (toc_title_equal(s_toc[k], ne)) { dup = k; break; }
-        }
-        if (dup >= 0) {
-            s_toc[dup] = ne;
-            continue;
-        }
-        if (s_toc_count >= s_toc_cap && !ensure_toc_cap(s_toc_count + 1)) break;
-        s_toc[s_toc_count++] = ne;
-    }
-    ESP_LOGI(kTag, "toc: %d entries", s_toc_count);
-    if (s_toc_count > 0) {
-        const TocEntry &a = s_toc[0];
-        const TocEntry &b = s_toc[s_toc_count - 1];
-        ESP_LOGI(kTag, "toc first: p%d %.*s | last: p%d %.*s", a.page + 1, a.len,
-                 reinterpret_cast<const char *>(s_text + a.off), b.page + 1, b.len,
-                 reinterpret_cast<const char *>(s_text + b.off));
-    }
-}
+// 章节表（s_chaps）在打开书时由 scan_chapters_run 生成，目录页码改为
+// 字节百分比展示，跳转走 book_store_goto_chapter()。
 
 // ---------- NVS 进度 ----------
 uint32_t fnv1a(const char *s)
@@ -905,12 +1002,14 @@ void save_progress_offset(const char *file, uint32_t off)
 }
 
 // 当前页首行的字节偏移，没有内容时返回 0。
+// 当前页首行的全局字节偏移（TXT = 文件偏移，epub = 解码偏移）。
+// 这个锚点跨章节窗口、换字号、换全屏都有效，是进度与书签的唯一坐标。
 uint32_t current_page_offset()
 {
     if (s_page_count <= 0 || !s_lines || !s_page_first) return 0;
     const int line = s_page_first[s_page];
     if (line < 0 || line >= s_line_count) return 0;
-    return s_lines[line].off;
+    return s_seg_off + s_lines[line].off;
 }
 
 // 累计阅读时长的 key 与页进度共用文件名 hash，前缀换一个字母区分。
@@ -933,6 +1032,40 @@ void save_seconds(const char *file, uint32_t sec)
     nvs_handle_t h;
     if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) != ESP_OK) return;
     nvs_set_u32(h, key, sec);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+// ---------- 今日阅读累计（跨天归零） ----------
+// 只在「离开阅读器」结算时长时累加，所以一分钟以内的浮点误差不会滚成雪球。
+// 跨天判断用本地日期；RTC 还没对上（年份 < 2024）时不做归零，避免时钟没同步
+// 就把当天数据清空。
+uint32_t today_date_key()
+{
+    const time_t now = time(nullptr);
+    struct tm t = {};
+    localtime_r(&now, &t);
+    if (t.tm_year + 1900 < 2024) return 0;
+    return static_cast<uint32_t>((t.tm_year + 1900) * 10000 +
+                                 (t.tm_mon + 1) * 100 + t.tm_mday);
+}
+
+void add_today_seconds(uint32_t sec)
+{
+    if (sec == 0) return;
+    const uint32_t day = today_date_key();
+    nvs_handle_t h;
+    if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) != ESP_OK) return;
+    uint32_t stored_day = 0, total = 0;
+    if (nvs_get_u32(h, "rd_day", &stored_day) != ESP_OK) stored_day = 0;
+    if (nvs_get_u32(h, "rd_sec", &total) != ESP_OK) total = 0;
+    if (day != 0 && stored_day != day) {
+        total = 0;
+        stored_day = day;
+    }
+    total += sec;
+    nvs_set_u32(h, "rd_day", stored_day);
+    nvs_set_u32(h, "rd_sec", total);
     nvs_commit(h);
     nvs_close(h);
 }
@@ -981,30 +1114,44 @@ void save_book_seq(const char *file, uint32_t v)
 }
 
 // ---------- NVS 书签 ----------
-// 一本书 8 个书签页号打包成一个 16 字节 blob，key 前缀 b。
+// 书签：8 个条目打包成 blob（锚点 4B + 摘录 56B），key 前缀 B。
+// 按字节锚点记录，跨章节窗口、换字号、换全屏都有效；旧的按页号存的
+// 书签（key 前缀 b）在新格式里自然失效。
 void bookmark_key(const char *file, char *out, size_t cap)
 {
-    std::snprintf(out, cap, "b%08x", static_cast<unsigned>(fnv1a(file)));
+    std::snprintf(out, cap, "B%08x", static_cast<unsigned>(fnv1a(file)));
 }
 
 void load_bookmarks(const char *file)
 {
     s_bookmark_count = 0;
-    for (int i = 0; i < kMaxBookmarks; ++i) s_bookmarks[i] = kNoBookmark;
+    for (int i = 0; i < kMaxBookmarks; ++i) {
+        s_bookmarks[i].anchor = kNoBookmark;
+        s_bookmarks[i].text[0] = '\0';
+    }
     if (!file || !*file) return;
     char key[16];
     bookmark_key(file, key, sizeof(key));
     nvs_handle_t h;
     if (nvs_open(kNvsNamespace, NVS_READONLY, &h) != ESP_OK) return;
-    uint16_t raw[kMaxBookmarks] = {};
+    Bookmark raw[kMaxBookmarks] = {};
     size_t len = sizeof(raw);
     const esp_err_t err = nvs_get_blob(h, key, raw, &len);
     nvs_close(h);
     if (err != ESP_OK || len != sizeof(raw)) return;
-    // 落到数组里时保持升序，顺手丢掉越界项。
     for (int i = 0; i < kMaxBookmarks; ++i) {
-        if (raw[i] == kNoBookmark || raw[i] >= 0x7FFF) continue;
+        if (raw[i].anchor == kNoBookmark || raw[i].anchor == 0) continue;
         s_bookmarks[s_bookmark_count++] = raw[i];
+    }
+    // 按锚点升序
+    for (int i = 1; i < s_bookmark_count; ++i) {
+        const Bookmark t = s_bookmarks[i];
+        int j = i - 1;
+        while (j >= 0 && s_bookmarks[j].anchor > t.anchor) {
+            s_bookmarks[j + 1] = s_bookmarks[j];
+            --j;
+        }
+        s_bookmarks[j + 1] = t;
     }
     ESP_LOGI(kTag, "bookmarks: %d loaded", s_bookmark_count);
 }
@@ -1016,9 +1163,10 @@ void save_bookmarks(const char *file)
     bookmark_key(file, key, sizeof(key));
     nvs_handle_t h;
     if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) != ESP_OK) return;
-    uint16_t raw[kMaxBookmarks];
+    Bookmark raw[kMaxBookmarks];
     for (int i = 0; i < kMaxBookmarks; ++i) {
-        raw[i] = (i < s_bookmark_count) ? s_bookmarks[i] : kNoBookmark;
+        if (i < s_bookmark_count) raw[i] = s_bookmarks[i];
+        else { raw[i].anchor = kNoBookmark; raw[i].text[0] = '\0'; }
     }
     nvs_set_blob(h, key, raw, sizeof(raw));
     nvs_commit(h);
@@ -1159,21 +1307,173 @@ int index_of_file(const char *file)
 
 void free_open_state()
 {
-    if (s_text) { heap_caps_free(s_text); s_text = nullptr; }
+    if (s_win && s_win_owned) { heap_caps_free(s_win); }
+    s_win = nullptr;
+    s_win_len = 0;
+    s_win_owned = false;
+    if (s_raw) { heap_caps_free(s_raw); s_raw = nullptr; }
+    s_raw_cap = 0;
+    if (s_epub) { heap_caps_free(s_epub); s_epub = nullptr; }
+    s_epub_len = 0;
     if (s_lines) { heap_caps_free(s_lines); s_lines = nullptr; }
     if (s_page_first) { heap_caps_free(s_page_first); s_page_first = nullptr; }
-    if (s_toc) { heap_caps_free(s_toc); s_toc = nullptr; }
-    s_text_len = 0;
     s_line_count = 0;
     s_line_cap = 0;
     s_page_count = 0;
     s_page_cap = 0;
     s_page = 0;
-    s_toc_count = 0;
-    s_toc_cap = 0;
+    s_seg_off = 0;
+    s_seg_end = 0;
+    s_seg_chap = -1;
+    s_seg_index = 0;
     s_bookmark_count = 0;
-    for (int i = 0; i < kMaxBookmarks; ++i) s_bookmarks[i] = kNoBookmark;
+    for (int i = 0; i < kMaxBookmarks; ++i) {
+        s_bookmarks[i].anchor = kNoBookmark;
+        s_bookmarks[i].text[0] = '\0';
+    }
     s_open_index = -1;
+    s_book_size = 0;
+    s_is_epub = false;
+    s_book_path[0] = '\0';
+}
+
+// ---------- 段（章节窗口）载入 ----------
+
+// 每段覆盖的原始字节预算。TXT 是文件字节，epub 是解码字节。
+uint32_t seg_budget(void)
+{
+    return static_cast<uint32_t>(kRawChunk);
+}
+
+int seg_count_of(int chap)
+{
+    if (chap < 0 || chap >= s_chap_count) return 0;
+    const uint32_t span = s_chaps[chap].end - s_chaps[chap].off;
+    return static_cast<int>((span + seg_budget() - 1) / seg_budget());
+}
+
+int chapter_of_offset(uint32_t off)
+{
+    int lo = 0, hi = s_chap_count - 1, ans = 0;
+    while (lo <= hi) {
+        const int mid = (lo + hi) / 2;
+        if (s_chaps[mid].off <= off) { ans = mid; lo = mid + 1; }
+        else hi = mid - 1;
+    }
+    return ans;
+}
+
+int seg_index_of(int chap, uint32_t off)
+{
+    if (chap < 0 || chap >= s_chap_count) return 0;
+    uint32_t rel = off - s_chaps[chap].off;
+    const uint32_t budget = seg_budget();
+    const uint32_t span = s_chaps[chap].end - s_chaps[chap].off;
+    if (rel >= span) rel = span ? span - 1 : 0;
+    return static_cast<int>(rel / budget);
+}
+
+bool ensure_win_buffers(void)
+{
+    if (!s_win) {
+        s_win = static_cast<uint8_t *>(heap_caps_malloc(
+            kWinBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!s_win) {
+            set_diag("内存不足，开不了这本书");
+            return false;
+        }
+        s_win_owned = true;
+    }
+    if (!s_raw) {
+        s_raw = static_cast<uint8_t *>(heap_caps_malloc(
+            kStreamRaw, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!s_raw) {
+            set_diag("内存不足，开不了这本书");
+            return false;
+        }
+        s_raw_cap = kStreamRaw;
+    }
+    return true;
+}
+
+// 载入一个段的文本到 s_win（不排版）。成功返回 true。
+bool load_segment_text(int chap, int seg)
+{
+    if (chap < 0 || chap >= s_chap_count) return false;
+    const Chapter &c = s_chaps[chap];
+    const uint32_t budget = seg_budget();
+    const uint32_t seg_off = c.off + static_cast<uint32_t>(seg) * budget;
+    if (seg_off >= c.end) return false;
+    const uint32_t seg_end =
+        (c.end < seg_off + budget) ? c.end : seg_off + budget;
+
+    if (s_win && s_win_owned) { heap_caps_free(s_win); s_win = nullptr; }
+    s_win_owned = false;
+    s_win_len = 0;
+    s_seg_off = seg_off;
+    s_seg_end = seg_off;
+    s_seg_chap = chap;
+    s_seg_index = seg;
+
+    if (s_is_epub) {
+        // epub 纯文字已整体在内存里，窗口直接指向它。
+        s_win = s_epub + seg_off;
+        s_win_len = seg_end - seg_off;
+        s_seg_end = seg_end;
+        return s_win_len > 0;
+    }
+
+    if (!ensure_win_buffers()) return false;
+    FILE *f = std::fopen(s_book_path, "rb");
+    if (!f) {
+        set_diag("打开文件失败");
+        return false;
+    }
+    if (std::fseek(f, static_cast<long>(seg_off), SEEK_SET) != 0) {
+        std::fclose(f);
+        set_diag("读取文件失败");
+        return false;
+    }
+    StreamIt it;
+    it.f = f;
+    it.buf = s_raw;
+    it.buf_cap = s_raw_cap;
+    it.buf_base = seg_off;
+    it.ip = 0;
+    it.end_ = 0;
+    it.src = seg_off;
+    size_t o = 0;
+    uint32_t cp;
+    while (o + 4 <= kWinBytes && it_next(it, &cp) && it.src < seg_end) {
+        o += encode_utf8(s_win + o, cp);
+    }
+    std::fclose(f);
+    if (o == 0) {
+        set_diag("读取文件失败");
+        return false;
+    }
+    s_win_len = o;
+    // 段终点 = 最后一个完整字符之后（it.src），保证跨段不丢字、不重字。
+    s_seg_end = it.src > seg_off ? it.src : seg_off;
+    return true;
+}
+
+// 载入段并排版分页。
+bool load_segment(int chap, int seg)
+{
+    if (!load_segment_text(chap, seg)) return false;
+    if (!layout_text()) return false;
+    return true;
+}
+
+// 段内翻页/跳章之后统一落盘进度。
+void save_current_progress(void)
+{
+    if (s_open_index < 0 || s_open_index >= s_count) return;
+    const BookMeta &m = s_books[s_open_index];
+    save_progress(m.file, static_cast<uint16_t>(s_page));
+    save_progress_offset(m.file, current_page_offset());
+    s_books[s_open_index].progress = static_cast<uint16_t>(s_page);
 }
 
 }  // namespace
@@ -1280,10 +1580,9 @@ bool book_store_open(int index)
         return false;
     }
     book_font_load();
-    const BookMeta &m = s_books[index];
-    // epub 是 zip 容器，可能含图片远超 2MB；只对 TXT 套单文件上限。
-    if (m.type != BOOK_TYPE_EPUB && (m.size == 0 || m.size > kMaxFileBytes)) {
-        set_diag(m.size == 0 ? "文件是空的" : "文件超过 2MB 上限");
+    BookMeta &m = s_books[index];
+    if (m.size == 0) {
+        set_diag("文件是空的");
         return false;
     }
 
@@ -1296,10 +1595,11 @@ bool book_store_open(int index)
 
     // 先释放上一本书占的 PSRAM，再分配新书，避免峰值叠加。
     free_open_state();
+    s_is_epub = (m.type == BOOK_TYPE_EPUB);
+    std::snprintf(s_book_path, sizeof(s_book_path), "%s", path);
 
-    const char *enc = "UTF-8";
-    if (m.type == BOOK_TYPE_EPUB) {
-        // epub：解出纯文字（UTF-8），后续排版分页与 TXT 完全共用。
+    if (s_is_epub) {
+        // epub：解出纯文字（UTF-8）常驻（≤4MB），章节与排版都在它上面做。
         char diag[96] = {};
         book_epub::Alloc ea;
         ea.malloc_fn = epub_alloc;
@@ -1312,35 +1612,79 @@ bool book_store_open(int index)
             set_diag(diag[0] ? diag : "epub 打开失败");
             return false;
         }
-        // extract 用 PSRAM 分配，直接接管为 s_text（heap_caps_free 等价释放）。
-        s_text = reinterpret_cast<uint8_t *>(er.text);
-        s_text_len = er.len;
-        enc = "EPUB 纯文字";
+        if (er.len == 0) {
+            ea.free_fn(er.text);
+            set_diag("这本书是空的");
+            return false;
+        }
+        s_epub = reinterpret_cast<uint8_t *>(er.text);
+        s_epub_len = er.len;
+        s_book_size = er.len;
+        // epub 文本已在内存，直接迭代扫章节。
+        StreamIt it;
+        it.mem = s_epub;
+        it.mem_len = s_epub_len;
+        it.buf = s_epub;
+        it.ip = 0;
+        it.end_ = s_epub_len;
+        it.buf_base = 0;
+        scan_chapters_run(it);
+        if (s_chap_count <= 0) {
+            set_diag("章节扫描失败");
+            return false;
+        }
     } else {
+        // TXT：不再整本载入，也不再限制 2MB。先流式扫一遍章节目录
+        //（只记每章的字节区间，5MB 的书约 1~2 秒），阅读时按章载入。
+        set_diag("正在扫描章节…");
         FILE *f = std::fopen(path, "rb");
         if (!f) {
             set_diag("打开文件失败");
             return false;
         }
-        s_text = load_text_stream(f, m.size, &s_text_len, &enc);
+        StreamIt it;
+        it.f = f;
+        it.buf = static_cast<uint8_t *>(heap_caps_malloc(
+            kStreamRaw, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        it.buf_cap = kStreamRaw;
+        if (!it.buf) {
+            std::fclose(f);
+            set_diag("内存不足，扫不了章节");
+            return false;
+        }
+        scan_chapters_run(it);
+        heap_caps_free(it.buf);
         std::fclose(f);
-        if (!s_text) return false;
-        // 容量按最坏 1.5 倍预留，缩到实长把 PSRAM 让给行表。
-        // 缩小 realloc 通常原地完成，不产生拷贝。
-        if (auto *shrunk = static_cast<uint8_t *>(heap_caps_realloc(
-                s_text, s_text_len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT))) {
-            s_text = shrunk;
+        s_book_size = m.size;
+        if (s_chap_count <= 0) {
+            set_diag("章节扫描失败");
+            return false;
         }
     }
-    const int64_t t_conv_us = esp_timer_get_time();
+    // 末章终点统一压到全书末尾（扫描循环里 it.src 停在最后一个完整字符，
+    // 与文件末尾可能有出入；epub 则是解码长度，天然精确）。
+    if (s_chap_count > 0) s_chaps[s_chap_count - 1].end = s_book_size;
 
-    if (!layout_text()) {
+    // 按字节锚点恢复进度：锚点定位到章 → 段 → 段内页，跨字号/全屏都有效。
+    int page = 0;
+    const uint32_t anchor = load_progress_offset(m.file);
+    bool restored = false;
+    if (anchor != kNoOffset && anchor < s_book_size) {
+        const int chap = chapter_of_offset(anchor);
+        const int seg = seg_index_of(chap, anchor);
+        if (load_segment(chap, seg)) {
+            const int line = line_at_or_before(anchor - s_seg_off);
+            page = page_of_line(line);
+            restored = true;
+        }
+    }
+    if (!restored && !load_segment(0, 0)) {
         free_open_state();
         return false;
     }
-    const int64_t t_layout_us = esp_timer_get_time();
-    build_toc();
-    load_bookmarks(m.file);
+    if (page >= s_page_count) page = s_page_count - 1;
+    if (page < 0) page = 0;
+    s_page = page;
 
     s_open_index = index;
     copy_str(s_cur_file, sizeof(s_cur_file), m.file);
@@ -1351,24 +1695,22 @@ bool book_store_open(int index)
     save_book_seq(m.file, s_read_seq);
     s_books[index].last_seq = s_read_seq;
 
-    int saved = m.progress;
-    // 有字节锚点时以它为准：页号在切换全屏/换字库后会失配，锚点不会。
-    const uint32_t anchor = load_progress_offset(m.file);
-    if (anchor != kNoOffset) {
-        saved = page_of_line(line_at_or_before(anchor));
-    }
-    if (saved < 0 || saved >= s_page_count) saved = 0;
-    s_page = saved;
-    s_books[index].pages = static_cast<uint16_t>(s_page_count);
+    const int saved = m.progress;
+    m.pages = static_cast<uint16_t>(s_page_count);
+    (void)saved;
 
-    ESP_LOGI(kTag, "open timing: read+convert=%lldms layout=%lldms",
-             static_cast<long long>((t_conv_us - t_open_us) / 1000),
-             static_cast<long long>((t_layout_us - t_conv_us) / 1000));
-    ESP_LOGI(kTag, "opened [%d] %s enc=%s text=%u bytes lines=%d pages=%d at page %d "
-             "psram_free=%uKB",
-             index, m.file, enc, static_cast<unsigned>(s_text_len), s_line_count,
+    const int64_t t_layout_us = esp_timer_get_time();
+    load_bookmarks(m.file);
+    save_current_progress();
+    ESP_LOGI(kTag, "opened [%d] %s enc=%s size=%uKB chaps=%d seg=(%d,%d) "
+             "seg_bytes=%u lines=%d pages=%d at page %d psram_free=%uKB, %lldms",
+             index, m.file, s_is_epub ? "epub" : "txt",
+             static_cast<unsigned>(s_book_size / 1024), s_chap_count,
+             s_seg_chap, s_seg_index,
+             static_cast<unsigned>(s_seg_end - s_seg_off), s_line_count,
              s_page_count, s_page,
-             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
+             static_cast<long long>((t_layout_us - t_open_us) / 1000));
     set_diag("ok");
     return true;
 }
@@ -1378,13 +1720,14 @@ void book_store_close(void)
     StoreLock lock;
     if (!lock.held) return;
     if (s_open_index >= 0 && s_open_index < s_count) {
-        save_progress(s_books[s_open_index].file, static_cast<uint16_t>(s_page));
-        save_progress_offset(s_books[s_open_index].file, current_page_offset());
-        s_books[s_open_index].progress = static_cast<uint16_t>(s_page);
+        save_current_progress();
     }
     free_open_state();
     s_open_index = -1;
     s_cur_file[0] = '\0';
+    // 正文实例的字库只在读书时才需要，回书架就释放（大的字号库 1.5MB），
+    // 下次打开书时 book_store_open 会自动重新加载。
+    book_font_unload();
 }
 
 int book_store_resort_recent(void)
@@ -1424,11 +1767,7 @@ bool book_store_goto_page(int page)
     if (page >= s_page_count) page = s_page_count - 1;
     if (page == s_page) return false;
     s_page = page;
-    if (s_open_index >= 0 && s_open_index < s_count) {
-        save_progress(s_books[s_open_index].file, static_cast<uint16_t>(s_page));
-        save_progress_offset(s_books[s_open_index].file, current_page_offset());
-        s_books[s_open_index].progress = static_cast<uint16_t>(s_page);
-    }
+    save_current_progress();
     return true;
 }
 
@@ -1444,16 +1783,130 @@ bool book_store_set_fullscreen(bool on)
 
     const uint32_t anchor = current_page_offset();
     if (!layout_text()) return false;
-    s_page = page_of_line(line_at_or_before(anchor));
-    build_toc();          // 页号全变了，目录要跟着重算
-    ESP_LOGI(kTag, "fullscreen=%d pages=%d page=%d", on ? 1 : 0, s_page_count,
-             s_page);
+    s_page = page_of_line(line_at_or_before(anchor - s_seg_off));
+    ESP_LOGI(kTag, "fullscreen=%d seg=(%d,%d) pages=%d page=%d", on ? 1 : 0,
+             s_seg_chap, s_seg_index, s_page_count, s_page);
     return true;
 }
 
 bool book_store_fullscreen(void)
 {
     return s_full;
+}
+
+// ---------- 字库 ----------
+
+namespace {
+struct FontEntry {
+    char name[56];
+    int px;
+};
+constexpr int kMaxFonts = 12;
+FontEntry s_fonts[kMaxFonts];
+int s_font_count = 0;
+
+int cmp_font(const void *a, const void *b)
+{
+    return std::strcmp(static_cast<const FontEntry *>(a)->name,
+                       static_cast<const FontEntry *>(b)->name);
+}
+} // namespace
+
+void book_store_refresh_fonts(void)
+{
+    s_font_count = 0;
+    DIR *d = opendir(kFontDir);
+    if (!d) return;
+    while (auto *e = readdir(d)) {
+        if (s_font_count >= kMaxFonts) break;
+        if (e->d_name[0] == '.') continue;
+        const char *dot = std::strrchr(e->d_name, '.');
+        if (!dot || std::strcmp(dot, ".bin") != 0) continue;
+        char path[160];
+        if (!join_path(path, sizeof(path), kFontDir, e->d_name)) continue;
+        FILE *f = std::fopen(path, "rb");
+        if (!f) continue;
+        uint8_t head[8] = {};
+        const size_t got = std::fread(head, 1, sizeof(head), f);
+        std::fclose(f);
+        // 只认 FPX1 且字号合理的文件，坏文件不进列表。
+        if (got != sizeof(head) || std::memcmp(head, "FPX1", 4) != 0) continue;
+        const int px = head[6] | (head[7] << 8);
+        if (px <= 0 || px > 64) continue;
+        FontEntry &fe = s_fonts[s_font_count++];
+        size_t nlen = std::strlen(e->d_name);
+        if (nlen >= sizeof(fe.name)) nlen = sizeof(fe.name) - 1;
+        std::memcpy(fe.name, e->d_name, nlen);
+        fe.name[nlen] = '\0';
+        fe.px = px;
+    }
+    closedir(d);
+    if (s_font_count > 1) {
+        qsort(s_fonts, s_font_count, sizeof(FontEntry), cmp_font);
+    }
+    ESP_LOGI(kTag, "font scan: %d usable in %s", s_font_count, kFontDir);
+}
+
+int book_store_font_count(void)
+{
+    return s_font_count;
+}
+
+const char *book_store_font_name(int i)
+{
+    if (i < 0 || i >= s_font_count) return nullptr;
+    return s_fonts[i].name;
+}
+
+int book_store_font_px(int i)
+{
+    if (i < 0 || i >= s_font_count) return 0;
+    return s_fonts[i].px;
+}
+
+int book_store_active_font_index(void)
+{
+    char cur[64];
+    if (!book_font_active_name(cur, sizeof(cur))) return -1;
+    for (int i = 0; i < s_font_count; ++i) {
+        if (std::strcmp(s_fonts[i].name, cur) == 0) return i;
+    }
+    return -1;
+}
+
+bool book_store_select_font(int i)
+{
+    if (i < 0 || i >= s_font_count) return false;
+    StoreLock lock;
+    if (!lock.held) {
+        set_diag("书库忙，稍后再试");
+        return false;
+    }
+    if (s_open_index < 0 || s_open_index >= s_count) {
+        set_diag("先打开一本书再换字体");
+        return false;
+    }
+    const uint32_t anchor = current_page_offset();
+    char prev[64];
+    book_font_active_name(prev, sizeof(prev));
+    if (!book_font_set_active(s_fonts[i].name)) {
+        set_diag("字体切换失败");
+        return false;
+    }
+    if (!book_font_load_named(s_fonts[i].name)) {
+        // 新字库载入失败（文件损坏等），回滚到之前的字库。
+        book_font_load_named(prev);
+        set_diag("字库载入失败，已还原");
+        return false;
+    }
+    if (!layout_text()) return false;
+    s_page = page_of_line(line_at_or_before(anchor - s_seg_off));
+    if (s_page < 0) s_page = 0;
+    if (s_page >= s_page_count) s_page = s_page_count - 1;
+    save_current_progress();
+    ESP_LOGI(kTag, "font -> %s px=%d seg=(%d,%d) pages=%d page=%d", s_fonts[i].name,
+             s_fonts[i].px, s_seg_chap, s_seg_index, s_page_count, s_page);
+    return true;
 }
 
 int book_store_page_lines(int page)
@@ -1468,7 +1921,7 @@ const char *book_store_line(int page, int nth, int *out_len, bool *out_gap)
     const Line &ln = s_lines[s_page_first[page] + nth];
     if (out_len) *out_len = ln.len;
     if (out_gap) *out_gap = ln.gap != 0;
-    return reinterpret_cast<const char *>(s_text + ln.off);
+    return reinterpret_cast<const char *>(s_win + ln.off);
 }
 
 int book_store_copy_line(int page, int nth, char *buf, int cap, bool *out_gap)
@@ -1497,35 +1950,111 @@ int book_store_open_progress(void)
     return s_page;
 }
 
-// ---------- 目录 ----------
+// ---------- 目录（章节表） ----------
 int book_store_toc_count(void)
 {
-    return s_toc_count;
+    return s_chap_count;
 }
 
-int book_store_toc_page(int i)
+// 第 i 章在全书中的位置（字节百分比 0~100），目录行右侧展示用。
+int book_store_toc_percent(int i)
 {
-    if (i < 0 || i >= s_toc_count) return -1;
-    return s_toc[i].page;
+    if (i < 0 || i >= s_chap_count || s_book_size <= 0) return 0;
+    int pct = static_cast<int>(static_cast<uint64_t>(s_chaps[i].off) * 100 / s_book_size);
+    return pct > 100 ? 100 : pct;
 }
 
 int book_store_toc_title(int i, char *buf, int cap)
 {
     if (!buf || cap <= 0) return 0;
     buf[0] = '\0';
-    if (i < 0 || i >= s_toc_count) return 0;
-    int len = s_toc[i].len;
+    if (i < 0 || i >= s_chap_count) return 0;
+    int len = static_cast<int>(std::strlen(s_chaps[i].title));
     if (len > cap - 1) len = cap - 1;
-    std::memcpy(buf, s_text + s_toc[i].off, static_cast<size_t>(len));
+    std::memcpy(buf, s_chaps[i].title, static_cast<size_t>(len));
     buf[len] = '\0';
     return len;
 }
 
-// ---------- 书签 ----------
-bool book_store_is_bookmarked(int page)
+// 当前阅读位置落在第几章（按段所属章节算）。
+int book_store_current_chapter(void)
 {
+    return s_seg_chap;
+}
+
+// 全书阅读进度（按当前页首行锚点算字节百分比）。
+int book_store_percent(void)
+{
+    if (s_book_size <= 0) return 0;
+    const uint32_t anchor = current_page_offset();
+    int pct = static_cast<int>(static_cast<uint64_t>(anchor) * 100 / s_book_size);
+    return pct > 100 ? 100 : pct;
+}
+
+// 跳到第 i 章开头（i 为目录下标）。段按锚点算不需要。
+bool book_store_goto_chapter(int i)
+{
+    if (s_open_index < 0 || i < 0 || i >= s_chap_count) return false;
+    StoreLock lock;
+    if (!lock.held) {
+        set_diag("书库忙，稍后再试");
+        return false;
+    }
+    if (!load_segment(i, 0)) return false;
+    s_page = 0;
+    save_current_progress();
+    ESP_LOGI(kTag, "goto chapter %d seg_bytes=%u", i,
+             static_cast<unsigned>(s_seg_end - s_seg_off));
+    return true;
+}
+
+// 翻页（自动跨段/跨章）。delta>0 后翻，<0 前翻，到全书边界返回 false。
+bool book_store_advance_page(int delta)
+{
+    if (s_open_index < 0 || s_chap_count <= 0 || delta == 0) return false;
+    StoreLock lock;
+    if (!lock.held) {
+        set_diag("书库忙，稍后再试");
+        return false;
+    }
+    bool ok = false;
+    if (delta > 0) {
+        if (s_page + 1 < s_page_count) {
+            s_page = s_page + 1;
+            ok = true;
+        } else if (s_seg_index + 1 < seg_count_of(s_seg_chap)) {
+            if (load_segment(s_seg_chap, s_seg_index + 1)) { s_page = 0; ok = true; }
+        } else if (s_seg_chap + 1 < s_chap_count) {
+            if (load_segment(s_seg_chap + 1, 0)) { s_page = 0; ok = true; }
+        }
+    } else {
+        if (s_page > 0) {
+            s_page = s_page - 1;
+            ok = true;
+        } else if (s_seg_index > 0) {
+            if (load_segment(s_seg_chap, s_seg_index - 1)) {
+                s_page = s_page_count > 0 ? s_page_count - 1 : 0;
+                ok = true;
+            }
+        } else if (s_seg_chap > 0) {
+            const int prev = s_seg_chap - 1;
+            const int segs = seg_count_of(prev);
+            if (load_segment(prev, segs - 1)) {
+                s_page = s_page_count > 0 ? s_page_count - 1 : 0;
+                ok = true;
+            }
+        }
+    }
+    if (ok) save_current_progress();
+    return ok;
+}
+
+// ---------- 书签（字节锚点版） ----------
+bool book_store_is_bookmarked_here(void)
+{
+    const uint32_t anchor = current_page_offset();
     for (int i = 0; i < s_bookmark_count; ++i)
-        if (s_bookmarks[i] == static_cast<uint16_t>(page)) return true;
+        if (s_bookmarks[i].anchor == anchor) return true;
     return false;
 }
 
@@ -1534,42 +2063,104 @@ int book_store_bookmark_count(void)
     return s_bookmark_count;
 }
 
-int book_store_bookmark_page(int i)
+// 第 i 个书签的摘录文案（建书签时那页的首行）。
+int book_store_bookmark_label(int i, char *buf, int cap)
 {
-    if (i < 0 || i >= s_bookmark_count) return -1;
-    return s_bookmarks[i];
+    if (!buf || cap <= 0) return 0;
+    buf[0] = '\0';
+    if (i < 0 || i >= s_bookmark_count) return 0;
+    std::snprintf(buf, static_cast<size_t>(cap), "%s", s_bookmarks[i].text);
+    return static_cast<int>(std::strlen(buf));
 }
 
+// 跳到第 i 个书签：按锚点定位章节、段和段内页。
+bool book_store_bookmark_goto(int i)
+{
+    if (s_open_index < 0 || i < 0 || i >= s_bookmark_count) return false;
+    StoreLock lock;
+    if (!lock.held) {
+        set_diag("书库忙，稍后再试");
+        return false;
+    }
+    const uint32_t anchor = s_bookmarks[i].anchor;
+    if (anchor == kNoBookmark || anchor >= s_book_size) return false;
+    const int chap = chapter_of_offset(anchor);
+    if (!load_segment(chap, seg_index_of(chap, anchor))) return false;
+    s_page = page_of_line(line_at_or_before(anchor - s_seg_off));
+    if (s_page >= s_page_count) s_page = s_page_count - 1;
+    if (s_page < 0) s_page = 0;
+    save_current_progress();
+    return true;
+}
+
+// 删除第 i 个书签（不动阅读位置）。返回 true 表示删掉了。
+bool book_store_bookmark_remove(int i)
+{
+    if (s_open_index < 0 || i < 0 || i >= s_bookmark_count) return false;
+    StoreLock lock;
+    if (!lock.held) return false;
+    const uint32_t anchor = s_bookmarks[i].anchor;
+    for (int k = i; k + 1 < s_bookmark_count; ++k) {
+        s_bookmarks[k] = s_bookmarks[k + 1];
+    }
+    --s_bookmark_count;
+    s_bookmarks[s_bookmark_count].anchor = kNoBookmark;
+    s_bookmarks[s_bookmark_count].text[0] = '\0';
+    save_bookmarks(s_books[s_open_index].file);
+    ESP_LOGI(kTag, "bookmark removed @%u, %d left", static_cast<unsigned>(anchor),
+             s_bookmark_count);
+    return true;
+}
+
+// 在当前页加/删书签。返回 1 新增、0 移除、-1 已满。page 参数保留仅为兼容。
 int book_store_toggle_bookmark(int page)
 {
-    if (page < 0 || page >= s_page_count || s_open_index < 0) return -1;
+    (void)page;
+    if (s_open_index < 0 || s_page_count <= 0) return -1;
     StoreLock lock;
     if (!lock.held) return -1;
 
-    const uint16_t target = static_cast<uint16_t>(page);
+    const uint32_t anchor = current_page_offset();
     for (int i = 0; i < s_bookmark_count; ++i) {
-        if (s_bookmarks[i] != target) continue;
-        for (int k = i; k + 1 < s_bookmark_count; ++k) s_bookmarks[k] = s_bookmarks[k + 1];
+        if (s_bookmarks[i].anchor != anchor) continue;
+        for (int k = i; k + 1 < s_bookmark_count; ++k) {
+            s_bookmarks[k] = s_bookmarks[k + 1];
+        }
         --s_bookmark_count;
-        s_bookmarks[s_bookmark_count] = kNoBookmark;
+        s_bookmarks[s_bookmark_count].anchor = kNoBookmark;
+        s_bookmarks[s_bookmark_count].text[0] = '\0';
         save_bookmarks(s_books[s_open_index].file);
-        ESP_LOGI(kTag, "bookmark removed p%d, %d left", page + 1, s_bookmark_count);
+        ESP_LOGI(kTag, "bookmark removed @%u, %d left", static_cast<unsigned>(anchor),
+                 s_bookmark_count);
         return 0;
     }
     if (s_bookmark_count >= kMaxBookmarks) {
         ESP_LOGW(kTag, "bookmark full (%d)", kMaxBookmarks);
         return -1;
     }
-    // 插到升序位置
+    Bookmark ne = {};
+    ne.anchor = anchor;
+    char snippet[80];
+    book_store_copy_line(s_page, 0, snippet, sizeof(snippet), nullptr);
+    int n = static_cast<int>(std::strlen(snippet));
+    if (n > static_cast<int>(sizeof(ne.text)) - 1) {
+        n = sizeof(ne.text) - 1;
+        while (n > 0 && (static_cast<unsigned char>(snippet[n]) & 0xC0) == 0x80) --n;
+    }
+    std::memcpy(ne.text, snippet, static_cast<size_t>(n));
+    ne.text[n] = '\0';
+    if (!ne.text[0]) std::snprintf(ne.text, sizeof(ne.text), "书签");
+    // 按锚点升序插入
     int pos = s_bookmark_count;
-    while (pos > 0 && s_bookmarks[pos - 1] > target) {
+    while (pos > 0 && s_bookmarks[pos - 1].anchor > anchor) {
         s_bookmarks[pos] = s_bookmarks[pos - 1];
         --pos;
     }
-    s_bookmarks[pos] = target;
+    s_bookmarks[pos] = ne;
     ++s_bookmark_count;
     save_bookmarks(s_books[s_open_index].file);
-    ESP_LOGI(kTag, "bookmark added p%d, %d total", page + 1, s_bookmark_count);
+    ESP_LOGI(kTag, "bookmark added @%u, %d total", static_cast<unsigned>(anchor),
+             s_bookmark_count);
     return 1;
 }
 
@@ -1587,6 +2178,20 @@ void book_store_add_reading_seconds(int index, int seconds)
     uint32_t total = s_books[index].seconds + static_cast<uint32_t>(seconds);
     s_books[index].seconds = total;
     save_seconds(s_books[index].file, total);
+    add_today_seconds(static_cast<uint32_t>(seconds));
+}
+
+uint32_t book_store_today_reading_seconds(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(kNvsNamespace, NVS_READONLY, &h) != ESP_OK) return 0;
+    uint32_t stored_day = 0, total = 0;
+    if (nvs_get_u32(h, "rd_day", &stored_day) != ESP_OK) stored_day = 0;
+    if (nvs_get_u32(h, "rd_sec", &total) != ESP_OK) total = 0;
+    nvs_close(h);
+    const uint32_t day = today_date_key();
+    if (day != 0 && stored_day != day) return 0;
+    return total;
 }
 
 const char *book_store_diagnostic(void)

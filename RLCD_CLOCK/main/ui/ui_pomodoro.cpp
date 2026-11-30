@@ -11,6 +11,7 @@
 #include "local_sensor_state.h" // get_local_sensor_snapshot 温湿度
 #include "wifi_portal_state.h"  // wifi_station_ip_snapshot WiFi 状态
 #include "ui_canvas_primitives.h"
+#include "ui_status_bar.h"
 #include "ui_page_state.h"
 
 #include "assets/fusion_pixel_12_font.h"
@@ -222,104 +223,9 @@ void draw_tomato(int cx, int cy, int icon_index)
 }
 
 // ---------- 版式常量（与预览一致） ----------
-constexpr int STATUS_H = 32;
-constexpr int ICON_CX[5] = {170, 225, 300, 322, 365};
+constexpr int STATUS_H = kStatusBarHeight;
 constexpr int BAR_Y = 282;
 constexpr int DY = 12;  // 中间 UI 相对参考截图整体下移
-
-// 顶部状态栏（与主菜单完全一致）。
-constexpr int TIME_X0 = 2, TIME_X1 = 120, TIME_Y0 = 0, TIME_Y1 = STATUS_H - 2;
-constexpr int BATT_X1 = ICON_CX[4] - 30, BATT_X2 = W - 2;
-constexpr int BATT_Y0 = 8, BATT_Y1 = STATUS_H - 2;
-constexpr int ENV_X1 = ICON_CX[0] - 24, ENV_X2 = ICON_CX[1] + 28;
-constexpr int ENV_Y0 = 5, ENV_Y1 = STATUS_H - 2;
-constexpr int WIFI_X1 = ICON_CX[2] - 12, WIFI_X2 = ICON_CX[2] + 12;
-constexpr int WIFI_Y0 = 5, WIFI_Y1 = STATUS_H - 2;
-constexpr int BT_X1 = ICON_CX[3] - 12, BT_X2 = ICON_CX[3] + 12;
-constexpr int BT_Y0 = 5, BT_Y1 = STATUS_H - 2;
-
-void draw_time(const struct tm *local)
-{
-    char buf[32];
-    int hh = local ? local->tm_hour : 9;
-    int mm = local ? local->tm_min : 41;
-    int year = local ? local->tm_year + 1900 : 2026;
-    int mon = local ? local->tm_mon + 1 : 11;
-    int day = local ? local->tm_mday : 24;
-    snprintf(buf, sizeof(buf), "%02d:%02d", hh, mm);
-    text12(6, 6, buf, 2);
-    snprintf(buf, sizeof(buf), "%04d-%02d-%02d", year, mon, day);
-    text12(68, 10, buf, 1, -1);
-}
-
-void draw_battery(int battery_percent)
-{
-    char pctbuf[12];
-    int pct = battery_percent < 0 ? 75 : battery_percent;
-    snprintf(pctbuf, sizeof(pctbuf), "%d%%", pct);
-    int group_w = 28 + 3 + text_width12(pctbuf);
-    int bx = ICON_CX[4] - group_w / 2;
-    rect_frame(bx, 10, bx + 24, 22);
-    fill_rect(bx + 25, 14, bx + 27, 18);
-    int filled = (pct >= 75) ? 4 : (pct >= 50) ? 3 : (pct >= 25) ? 2 : (pct > 0) ? 1 : 0;
-    for (int k = 0; k < 4; ++k) {
-        int qx = bx + 2 + k * 5;
-        if (k < filled) fill_rect(qx, 12, qx + 3, 20);
-        else rect_frame(qx, 12, qx + 3, 20);
-    }
-    text12(bx + 31, 12, pctbuf);
-}
-
-void draw_icon_text_group(const char *icon, const char *text, int cx)
-{
-    int group_w = 18 + 2 + text_width12(text);
-    int sx = cx - group_w / 2;
-    draw_icon(icon, sx, 7);
-    text12(sx + 20, 11, text);
-}
-
-void draw_env(float temperature, float humidity, bool sensor_ok)
-{
-    char tbuf[16], hbuf[16];
-    if (sensor_ok) {
-        snprintf(tbuf, sizeof(tbuf), "%.0f°C", temperature);
-        snprintf(hbuf, sizeof(hbuf), "%.0f%%", humidity);
-    } else {
-        snprintf(tbuf, sizeof(tbuf), "--°C");
-        snprintf(hbuf, sizeof(hbuf), "--%%");
-    }
-    draw_icon_text_group("thermometer_sun_18", tbuf, ICON_CX[0]);
-    draw_icon_text_group("droplets_18", hbuf, ICON_CX[1]);
-}
-
-void draw_bt_icon(bool connected)
-{
-    draw_icon(connected ? "bluetooth_18" : "bluetooth_off_18", ICON_CX[3] - 9, 7);
-}
-
-void draw_wifi_icon(bool connected)
-{
-    draw_icon(connected ? "wifi_18" : "wifi_off_18", ICON_CX[2] - 9, 7);
-}
-
-bool wifi_connected()
-{
-    char ip[kWifiStationIpTextLen] = {};
-    return wifi_station_ip_snapshot(ip, sizeof(ip));
-}
-
-void draw_status_bar(const struct tm *local, int battery_percent)
-{
-    float temperature = 0.0f, humidity = 0.0f;
-    const bool sensor_ok = get_local_sensor_snapshot(&temperature, &humidity,
-                                                     nullptr, nullptr);
-    draw_time(local);
-    draw_env(temperature, humidity, sensor_ok);
-    draw_wifi_icon(wifi_connected());
-    draw_bt_icon(pad_state() == PAD_STATE_READY);
-    draw_battery(battery_percent);
-    fill_rect(0, STATUS_H, W - 1, STATUS_H + 2);
-}
 
 // ---------- 静态元素（标题栏 / 切角框 / 底栏 / 横线） ----------
 // 标题组居中常量：左侧对齐圆环中心 107，右侧对齐方形框中心 301。
@@ -623,7 +529,7 @@ void pomodoro_redraw_all(const PomodoroView *view, const struct tm *local,
 {
     if (!s_canvas || !view) return;
     fill_rect(0, 0, W - 1, H - 1, false);
-    draw_status_bar(local, battery_percent);
+    status_bar_draw(s_canvas, s_buf, status_bar_system_data(local, battery_percent));
     draw_title(view->session);
     draw_ring(view);
     draw_countdown(view);
@@ -640,7 +546,7 @@ void pomodoro_refresh_status_bar(const struct tm *local, int battery_percent)
     if (!s_canvas) return;
     constexpr int SB_X1 = 0, SB_Y1 = 0, SB_X2 = W - 1, SB_Y2 = STATUS_H + 2;
     clear_rect(SB_X1, SB_Y1, SB_X2, SB_Y2);
-    draw_status_bar(local, battery_percent);
+    status_bar_draw(s_canvas, s_buf, status_bar_system_data(local, battery_percent));
     invalidate_rect(SB_X1, SB_Y1, SB_X2, SB_Y2);
 }
 
@@ -665,9 +571,7 @@ void pomodoro_refresh_countdown(const PomodoroView *view, int battery_percent)
     invalidate_rect(CD_X1, CD_Y1, CD_X2, CD_Y2);
 
     if (battery_percent >= 0) {
-        clear_rect(BATT_X1, BATT_Y0, BATT_X2, BATT_Y1);
-        draw_battery(battery_percent);
-        invalidate_rect(BATT_X1, BATT_Y0, BATT_X2, BATT_Y1);
+        status_bar_refresh_battery(s_canvas, s_buf, battery_percent);
     }
 }
 

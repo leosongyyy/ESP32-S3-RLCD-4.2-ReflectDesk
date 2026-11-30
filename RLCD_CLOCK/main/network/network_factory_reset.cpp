@@ -32,6 +32,7 @@ using network_page_storage::kPageMaskV3Key;
 using network_page_storage::kPageMaskV4Key;
 using network_page_storage::kPageMaskV5Key;
 using network_page_storage::kPageMaskV6Key;
+using network_page_storage::kPageMaskV7Key;
 using network_page_storage::kPageOrderV1Key;
 using network_page_storage::kPageOrderV2Key;
 using network_page_storage::kPageOrderV3Key;
@@ -66,6 +67,7 @@ constexpr const char *kSavedConfigKeys[] = {
     kPageMaskV4Key,
     kPageMaskV5Key,
     kPageMaskV6Key,
+    kPageMaskV7Key,
     kPageOrderV1Key,
     kPageOrderV2Key,
     kPageOrderV3Key,
@@ -75,7 +77,7 @@ constexpr const char *kSavedConfigKeys[] = {
     kGalleryRotationKey,
 };
 
-static_assert(array_count(kSavedConfigKeys) == 28,
+static_assert(array_count(kSavedConfigKeys) == 29,
               "factory reset key registry count changed; update its host test");
 static_assert(cstr_array_nonempty(kSavedConfigKeys),
               "factory reset config keys must be non-empty");

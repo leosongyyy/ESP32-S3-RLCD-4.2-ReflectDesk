@@ -7,7 +7,6 @@
 int settings_secondary_count(int primary);
 int clamp_settings_primary(int primary);
 int clamp_settings_secondary(int primary, int selected);
-int clamp_settings_selection_for_mode(int primary, int selected, bool page_toggle_mode);
 void reset_settings_confirmation();
 void reset_settings_navigation_state();
 void enter_settings_primary_navigation();

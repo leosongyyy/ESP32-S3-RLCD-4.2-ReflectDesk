@@ -31,23 +31,25 @@ constexpr size_t kPortalEscapedSsidSize =
 constexpr size_t kPortalEscapedCitySize =
     (kPortalWeatherCityNameSize - 1) * kPortalLongestHtmlEntitySize + 1;
 constexpr size_t kPortalSaveExtraTextSize = 220;
-// 24KB 是 Phase 1 的余量基线；新增「游戏 ROM」区块（约 1.8KB）后上调到 28KB，
-// 缓冲在 PSRAM 上分配，代价可忽略。
-constexpr size_t kPortalRootHtmlSize = 28672;
+// 24KB 是 Phase 1 的余量基线；新增「游戏 ROM」区块后上调到 28KB，
+// 换贴纸风格（样式基座变长）后再上调到 32KB，缓冲在 PSRAM 上分配，
+// 代价可忽略。
+constexpr size_t kPortalRootHtmlSize = 32768;
 constexpr size_t kPortalSaveResultHtmlSize = 12288;
 constexpr size_t kPortalOfflineResultHtmlSize = 10240;
 constexpr const char *kPortalSectionCloseHtml = "</div></div></section>";
-// 游戏 ROM 区块：<input type=file> + fetch 直发原始字节（不做 multipart 解析）。
+// 游戏 ROM 区块：贴纸风格卡片 + <input type=file> + fetch 直发原始字节
+// （不做 multipart 解析）。JS 逻辑与旧版一致，只换了外壳。
 // 注意这里刻意不使用 '%' 字符，避免与 html_append 的格式化串冲突。
 constexpr const char *kPortalRomSectionHtml =
-    "<section style='margin-top:18px;padding:16px;border:1px solid #d8dde6;border-radius:12px'>"
-    "<h2 style='margin:0 0 6px;font-size:17px'>游戏 ROM</h2>"
-    "<p style='margin:0 0 10px;color:#5b6472;font-size:13px'>"
-    "支持 .gb / .gbc，单个不超过 1.3MB；文件名只能用字母、数字、点、下划线、短横线。</p>"
-    "<input id='romFile' type='file' accept='.gb,.gbc'>"
-    "<button type='button' id='romUp' style='margin-left:8px;padding:6px 14px'>上传</button>"
-    "<p id='romMsg' style='color:#5b6472;font-size:13px;min-height:18px;margin:8px 0'></p>"
-    "<div id='romList' style='font-size:13px;line-height:1.7'></div></section>"
+    "<section class='card tint-mint' style='margin-top:4px'>"
+    "<div class='sec'><span class='badge'><svg viewBox='0 0 24 24'><path d='M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z'/></svg></span>"
+    "<div class='sec-copy'><h2>游戏 ROM</h2><p>支持 .gb / .gbc，单个不超过 1.3MB</p></div></div>"
+    "<p class='hint' style='margin:0 0 10px'>文件名只能用字母、数字、点、下划线、短横线。</p>"
+    "<div class='btn-row'><input id='romFile' type='file' accept='.gb,.gbc' style='flex:1 1 auto;height:44px'>"
+    "<button type='button' id='romUp' class='primary'>上传</button></div>"
+    "<p id='romMsg' class='status' style='min-height:18px'></p>"
+    "<div id='romList' class='flist' style='font-size:13px;line-height:1.7'></div></section>"
     "<script>(function(){"
     "var f=document.getElementById('romFile'),u=document.getElementById('romUp'),"
     "m=document.getElementById('romMsg'),b=document.getElementById('romList');"
@@ -60,8 +62,8 @@ constexpr const char *kPortalRomSectionHtml =
     "var row=document.createElement('div');row.style.display='flex';"
     "row.style.justifyContent='space-between';row.style.gap='8px';"
     "var s=document.createElement('span');s.textContent=p[0];"
-    "var d=document.createElement('button');d.type='button';d.textContent='删除';"
-    "d.style.padding='2px 10px';d.setAttribute('data-n',p[0]);"
+    "var d=document.createElement('button');d.type='button';d.textContent='删除';d.className='mini danger';"
+    "d.setAttribute('data-n',p[0]);"
     "d.onclick=function(){var n=this.getAttribute('data-n');"
     "if(!confirm('确认删除 '+n+' ?'))return;"
     "fetch('/roms/delete?name='+encodeURIComponent(n),{method:'POST'}).then(function(){"
@@ -299,7 +301,10 @@ void append_wifi_scan_list(char *html, size_t html_len)
     }
     html_append(html,
                 html_len,
-                "<section class='wifi-section portal-panel'><div class='portal-panel-body'><div class='section-title'><span>附近的 Wi-Fi（点击填入主 Wi-Fi）</span><a href='/'>重新扫描</a></div><div class='wifi-list'>");
+                "<section class='card'><div class='sec'><span class='badge'><svg viewBox='0 0 24 24'><path d='M5 12.55a11 11 0 0 1 14.08 0'/><path d='M1.42 9a16 16 0 0 1 21.16 0'/><path d='M8.53 16.11a6 6 0 0 1 6.95 0'/><line x1='12' y1='20' x2='12.01' y2='20'/></svg></span>"
+                "<div class='sec-copy'><h2>附近的 Wi-Fi</h2><p>点击填入主 Wi-Fi</p></div></div>"
+                "<div style='text-align:right;margin:-6px 0 10px'><a href='/' style='color:var(--accent);font-size:.8rem'>重新扫描</a></div>"
+                "<div class='wifi-list'>");
     wifi_scan_config_t scan_config = {};
     esp_err_t err = esp_wifi_scan_start(&scan_config, true);
     if (err != ESP_OK) {
@@ -366,6 +371,9 @@ void append_wifi_scan_list(char *html, size_t html_len)
 
 esp_err_t root_get_handler(httpd_req_t *req)
 {
+    // 手机端排查用：请求到底有没有打到设备上，看这一行就知道。
+    ESP_LOGI("portal_page", "root page requested from %s",
+             req && req->uri ? req->uri : "-");
     PortalPageTextWorkspace &text = reset_portal_page_text_workspace();
     (void)manual_weather_city_snapshot(text.weather_city,
                                        sizeof(text.weather_city));
@@ -401,8 +409,9 @@ esp_err_t root_get_handler(httpd_req_t *req)
     html_append(html.data(), html.size(),
                 "%s"
                 "<title>天气时钟配网</title><style>%s</style><script>%s</script></head>"
-                "<body><main class='portal-shell'><header class='portal-header'><div class='brand-lockup'><div class='brand-mark'>42</div><div class='brand-copy'><h1>天气时钟</h1><p>网络、天气与离线时间设置</p></div></div>"
-                "<div class='ap-meta'><span>设备热点</span><strong>%s</strong></div></header>"
+                "<body><main class='shell'><header class='hdr'><span class='badge'><svg viewBox='0 0 24 24'><rect x='3' y='4' width='18' height='16' rx='2'/><line x1='7' y1='9' x2='17' y2='9'/><line x1='7' y1='13' x2='13' y2='13'/></svg></span>"
+                "<div class='hdr-copy'><h1>天气时钟</h1><p>网络、天气与离线时间设置</p></div>"
+                "<div class='hdr-r'>设备热点<b>%s</b></div></header>"
                 "<section class='portal-form-shell'>%s%s%s",
                 kPortalHtmlHeadPrefix,
                 wifi_portal_ui::kCommonCss,
@@ -473,14 +482,18 @@ esp_err_t send_save_result_page(httpd_req_t *req,
                                  : (result == WifiPortalSaveResult::kValidating
                                         ? "验证中"
                                         : "失败");
+    const char *state_flag_class = result == WifiPortalSaveResult::kSuccess
+                                       ? "flag ok"
+                                   : (result == WifiPortalSaveResult::kValidating ? "flag" : "flag err");
     const int disconnect_reason = wifi_last_disconnect_reason();
     html_append(html.data(), html.size(),
                 "%s"
-                "<title>天气时钟配网结果</title><style>%s</style>%s</head><body><main class='result-shell'><section class='portal-panel result-panel'><div id='save-state' class='result-state'>%s</div><h1 id='save-title'>%s</h1><p id='save-body'>%s</p>"
-                "%s%s%s<div class='meta'>主 Wi-Fi：%s<br>备用 Wi-Fi：%s<br>API Host：已保存<br>天气城市：%s<br>最近一次 Wi-Fi 断开原因：%d</div><a class='primary-link' href='/'>返回配网页</a></section></main></body></html>",
+                "<title>天气时钟配网结果</title><style>%s</style>%s</head><body><main class='shell'><section class='card'><span id='save-state' class='%s'>%s</span><h1 id='save-title' style='font-family:var(--fd);font-size:1.3rem;margin:14px 0 7px'>%s</h1><p id='save-body' style='margin:0 0 6px'>%s</p>"
+                "%s%s%s<div class='meta'>主 Wi-Fi：%s<br>备用 Wi-Fi：%s<br>API Host：已保存<br>天气城市：%s<br>最近一次 Wi-Fi 断开原因：%d</div><a class='linkbtn' href='/'>返回配网页</a></section></main></body></html>",
                 kPortalHtmlHeadPrefix,
                 wifi_portal_ui::kCommonCss,
                 poll_script,
+                state_flag_class,
                 state_text,
                 title,
                 body,
@@ -504,9 +517,10 @@ esp_err_t send_offline_result_page(httpd_req_t *req, bool saved)
     }
     html_append(html.data(), html.size(),
                 "%s"
-                "<title>天气时钟离线模式</title><style>%s</style></head><body><main class='result-shell'><section class='portal-panel result-panel'><div class='result-state'>%s</div><h1>%s</h1><p>%s</p><a class='primary-link' href='/'>返回配网页</a></section></main></body></html>",
+                "<title>天气时钟离线模式</title><style>%s</style></head><body><main class='shell'><section class='card'><span class='%s'>%s</span><h1 style='font-family:var(--fd);font-size:1.3rem;margin:14px 0 7px'>%s</h1><p style='margin:0'>%s</p><a class='linkbtn' href='/'>返回配网页</a></section></main></body></html>",
                 kPortalHtmlHeadPrefix,
                 wifi_portal_ui::kCommonCss,
+                saved ? "flag ok" : "flag err",
                 saved ? "已开启" : "提示",
                 saved ? kPortalOfflineSavedTitle : kPortalOfflineInvalidTitle,
                 saved ? kPortalOfflineSavedBody : kPortalOfflineInvalidBody);

@@ -23,4 +23,6 @@ bool wait_for_audio_playback_idle(uint32_t timeout_ms,
 bool audio_codec_active();
 void request_setup_prompt_once();
 void request_settings_confirmation_chime();
+// 番茄钟阶段切换提醒：用设置里的提示音色连响三声，异步播放不阻塞调用方。
+void request_pomodoro_phase_chime();
 void play_hourly_chime(int hour, bool enforce_quiet_hours = true);

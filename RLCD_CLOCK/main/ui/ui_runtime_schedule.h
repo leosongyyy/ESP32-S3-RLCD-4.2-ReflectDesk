@@ -10,9 +10,16 @@ struct BatteryRuntimeSnapshot;
 
 struct UiRuntimeSurfaceSnapshot {
     bool setup_portal_active = false;
+    bool file_service_active = false;
     bool settings_requested = false;
     bool info_requested = false;
     bool network_diag_requested = false;
+
+    // 任一服务弹窗在屏上时都算交互面：按键屏蔽、页面刷新、超时豁免共用。
+    bool service_dialog_active() const
+    {
+        return setup_portal_active || file_service_active;
+    }
 
     bool auxiliary_page_requested() const
     {
@@ -21,7 +28,7 @@ struct UiRuntimeSurfaceSnapshot {
 
     bool interactive_surface_requested() const
     {
-        return setup_portal_active || auxiliary_page_requested();
+        return service_dialog_active() || auxiliary_page_requested();
     }
 };
 

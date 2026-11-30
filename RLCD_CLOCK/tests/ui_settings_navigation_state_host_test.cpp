@@ -11,11 +11,8 @@ bool snapshots_equal(const SettingsNavigationSnapshot &lhs,
                      const SettingsNavigationSnapshot &rhs)
 {
     return lhs.focus_secondary == rhs.focus_secondary &&
-           lhs.page_toggle_mode == rhs.page_toggle_mode &&
-           lhs.page_order_mode == rhs.page_order_mode &&
            lhs.primary_selection == rhs.primary_selection &&
-           lhs.selection == rhs.selection &&
-           lhs.page_order_selection == rhs.page_order_selection;
+           lhs.selection == rhs.selection;
 }
 } // namespace
 
@@ -23,24 +20,17 @@ int main()
 {
     const SettingsNavigationSnapshot initial = settings_navigation_snapshot();
     assert(!initial.focus_secondary);
-    assert(!initial.page_toggle_mode);
-    assert(!initial.page_order_mode);
     assert(initial.primary_selection == 0);
     assert(initial.selection == 0);
-    assert(initial.page_order_selection == 0);
 
     SettingsNavigationSnapshot first;
     first.focus_secondary = true;
-    first.page_toggle_mode = true;
     first.primary_selection = 2;
-    first.selection = 6;
-    first.page_order_selection = 4;
+    first.selection = 3;
 
     SettingsNavigationSnapshot second;
-    second.page_order_mode = true;
-    second.primary_selection = 3;
-    second.selection = 1;
-    second.page_order_selection = 5;
+    second.primary_selection = 1;
+    second.selection = 2;
 
     settings_navigation_store(first);
     assert(snapshots_equal(settings_navigation_snapshot(), first));

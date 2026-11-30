@@ -6,11 +6,6 @@
 
 #include <string.h>
 
-// 调试期临时：放在命名空间外面，否则 ui_work_page_catalog.cpp 里那句 extern
-// 会声明出另一个符号（命名空间内变量会被 mangle），链接期报 undefined reference。
-int g_page_mask_source = 0;   // 1=v6 2=v5 3=v4 4=default
-uint8_t g_page_mask_raw = 0;
-
 namespace network_page_storage {
 namespace {
 bool saved_page_order_matches(nvs_handle_t nvs,
@@ -33,28 +28,26 @@ bool saved_page_order_matches(nvs_handle_t nvs,
 uint8_t read_saved_page_mask(nvs_handle_t nvs)
 {
     uint8_t page_mask = kCurrentKnownPageMask;
+    // v7 是现行布局（bit0 天气时钟 / bit1 游戏），原样用，不做 remap。
+    // 必须排在最前：v6 里可能残留着被当成旧布局 remap 过的值，先读 v6 会把
+    // 游戏位再丢一次。
+    if (nvs_get_u8(nvs, kPageMaskV7Key, &page_mask) == ESP_OK) {
+        return normalize_work_page_enabled_mask(page_mask);
+    }
     if (nvs_get_u8(nvs, kPageMaskV6Key, &page_mask) == ESP_OK) {
-        g_page_mask_source = 1;
-        g_page_mask_raw = page_mask;
         // v6 掩码是旧 8 位布局，需要把游戏页（旧 6）搬到新 1 位。
         return normalize_work_page_enabled_mask(
             remap_legacy_page_mask(page_mask));
     }
     if (nvs_get_u8(nvs, kPageMaskV5Key, &page_mask) == ESP_OK) {
-        g_page_mask_source = 2;
-        g_page_mask_raw = page_mask;
         return normalize_work_page_enabled_mask(
             remap_legacy_page_mask(static_cast<uint8_t>(
                 page_mask | (1U << 7))));
     }
     if (nvs_get_u8(nvs, kPageMaskV4Key, &page_mask) == ESP_OK) {
-        g_page_mask_source = 3;
-        g_page_mask_raw = page_mask;
         return normalize_work_page_enabled_mask(
             migrate_v4_page_mask(page_mask));
     }
-    g_page_mask_source = 4;
-    g_page_mask_raw = page_mask;
     return page_mask;
 }
 

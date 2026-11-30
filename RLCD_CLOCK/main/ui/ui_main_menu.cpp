@@ -4,11 +4,15 @@
 #include "ui_main_menu.h"
 
 #include "app_display_config.h"
+#include "book/book_font.h"
+#include "book/book_store.h"     // 卡上全量中文字库，音乐卡歌名兜底
 #include "engine_api.h"         // 引擎层唯一 API 面（含手柄状态）
 #include "local_sensor_state.h" // get_local_sensor_snapshot 温湿度
+#include "music/music_player.h" // 音乐卡显示后台播放状态
 #include "wifi_portal_state.h"  // wifi_station_ip_snapshot WiFi 连接状态
 #include "ui_canvas_primitives.h"
 #include "ui_page_state.h"
+#include "ui_status_bar.h"
 
 #include "assets/fusion_pixel_12_font.h"
 #include "assets/fusion_pixel_8_font.h"
@@ -17,6 +21,7 @@
 #include "pomodoro/pomodoro_classic.h"
 
 #include <esp_log.h>
+#include <esp_timer.h>
 
 #include <atomic>
 #include <cstdio>
@@ -163,19 +168,76 @@ void blit_glyph(const G *g, const uint8_t *bits,
     }
 }
 
+// 统一的内置 / TF 卡字形视图。内置字库的 yoff 相对基线，卡上 FPX1 的
+// ytop 相对行顶，两套换算方式不同，用 line_top 区分。
+struct Glyph12Ref {
+    int w, h, xoff, yoff, dw, row_bytes;
+    const uint8_t *bits;
+    bool line_top;
+};
+
+Glyph12Ref s_glyph_view = {};
+
+// 先内置子集、缺字再落卡上全库。
+// 顺序刻意与音乐页相反：主菜单现有文案（模块名、星期、节气）全在内置子集里，
+// 走内置分支能保证这次改动不动任何一个已有字形；卡上字库只用来补歌名里的生僻字。
+// 走的是 UI 固定字库实例（fusion_pixel_12.bin），不随阅读正文换字体。
+const Glyph12Ref *find_glyph12(uint32_t cp)
+{
+    const fusion_pixel_12_glyph_t *b = find_glyph(cp);
+    if (b) {
+        s_glyph_view = {b->w, b->h, b->xoff, b->yoff, b->dw,
+                        b->row_bytes, fusion_pixel_12_bits + b->off, false};
+        return &s_glyph_view;
+    }
+    if (cp >= 0x4E00 && cp <= 0x9FFF && book_font_ui_ready()) {
+        const BookGlyph *g = book_font_ui_glyph(cp);
+        if (g) {
+            s_glyph_view = {g->w, g->h, g->xoff, g->ytop, g->dw,
+                            g->row_bytes, g->bits, true};
+            return &s_glyph_view;
+        }
+    }
+    return nullptr;
+}
+
+// top 是英文大写顶部，即行顶 + ascent。
+int glyph_top12(const Glyph12Ref &g, int top, int scale)
+{
+    constexpr int ascent = 9;
+    return g.line_top ? top + g.yoff * scale
+                      : (top + ascent * scale) - (g.yoff + g.h) * scale;
+}
+
+void blit_glyph12(const Glyph12Ref *g, int x, int top, int scale, bool ink)
+{
+    if (!g || g->row_bytes == 0) return;
+    const int glyph_top = glyph_top12(*g, top, scale);
+    for (int r = 0; r < g->h; ++r) {
+        for (int col = 0; col < g->w; ++col) {
+            const uint8_t byte = g->bits[r * g->row_bytes + col / 8];
+            if (byte & (1 << (7 - (col % 8)))) {
+                const int px = x + (g->xoff + col) * scale;
+                const int py = glyph_top + r * scale;
+                // 横向也必须铺满 scale：只填 px 一列的话，缩放后源列之间
+                // 会留出 1px 白缝，2 倍字看起来像被竖线划开。
+                fill_rect(px, py, px + scale - 1, py + scale - 1, ink);
+            }
+        }
+    }
+}
+
 // 主字库（12px），extra 为负字距。返回末端 x。
 int text12(int x, int top, const char *s, int scale = 1, int extra = 0,
            bool ink = true)
 {
-    constexpr int ascent = 9;  // 12px 大写墨迹高
     const char *p = s;
     int cx = x;
     while (*p) {
         uint32_t cp = utf8_next(&p);
-        const auto *g = find_glyph(cp);
+        const Glyph12Ref *g = find_glyph12(cp);
         if (g) {
-            int glyph_top = (top + ascent * scale) - (g->yoff + g->h) * scale;
-            blit_glyph(g, fusion_pixel_12_bits, cx, glyph_top, scale, ink);
+            blit_glyph12(g, cx, top, scale, ink);
             cx += g->dw * scale + extra;
         } else {
             cx += 6 * scale + extra;
@@ -190,7 +252,7 @@ int text_width12(const char *s, int scale = 1, int extra = 0)
     int adv = 0;
     while (*p) {
         uint32_t cp = utf8_next(&p);
-        const auto *g = find_glyph(cp);
+        const Glyph12Ref *g = find_glyph12(cp);
         adv += (g ? g->dw : 6) * scale + extra;
     }
     return adv;
@@ -258,7 +320,7 @@ void draw_icon(const char *name, int x, int y)
 }
 
 // ---------- 版式常量（与预览一致） ----------
-constexpr int STATUS_H = 32;
+constexpr int STATUS_H = kStatusBarHeight;
 // 右侧五个状态图标（温度/湿度/WiFi/蓝牙/电量）的显式中心坐标，与预览 mainmenu_preview.py 一致。
 // 日期时间占左侧 0..118；温度 170 / 湿度 225；WiFi 300 / 蓝牙 322 紧挨并贴近电池（电框左边缘 340）；电量 365。
 constexpr int ICON_CX[5] = {170, 225, 300, 322, 365};
@@ -278,118 +340,16 @@ struct Card {
 };
 
 constexpr Card kCards[8] = {
-    {"WEATHER",      "天气时钟", "cloud_sun_34",  MainMenuAction::kWeatherClock},
-    {"POMODORO",     "番茄钟",   "timer_34",      MainMenuAction::kPomodoro},
-    {"GAMES",        "游戏",     "gamepad_2_34",  MainMenuAction::kGameBoy},
-    {"READING",      "阅读",     "book_open_34",  MainMenuAction::kBookshelf},
-    {"MUSIC",        "音乐",     "music_34",      MainMenuAction::kNone},
-    {"NEWS",         "新闻",     "newspaper_34",  MainMenuAction::kNone},
-    {"AI ASSISTANT", "AI助手",   "bot_34",        MainMenuAction::kNone},
-    {"SETTINGS",     "设置",     "settings_34",   MainMenuAction::kSettings},
+    {"WEATHER",      "天气时钟", "weather_cloud_sun_34", MainMenuAction::kWeatherClock},
+    {"POMODORO",     "番茄钟",   "pomodoro_clock_34",    MainMenuAction::kPomodoro},
+    {"GAMES",        "游戏",     "games_gamepad_34",     MainMenuAction::kGameBoy},
+    {"READING",      "阅读",     "reading_book_34",      MainMenuAction::kBookshelf},
+    {"MUSIC",        "音乐",     "music_note_34",        MainMenuAction::kMusic},
+    {"NEWS",         "新闻",     "news_file_34",         MainMenuAction::kNone},
+    {"AI ASSISTANT", "AI助手",   "ai_robot_34",          MainMenuAction::kNone},
+    {"SETTINGS",     "设置",     "settings_gear_34",     MainMenuAction::kSettings},
 };
 
-// 状态栏左上角日期时间区（同一行：HH:MM 大字 + YYYY-MM-DD 小字）。
-// HH:MM scale=2 宽 56px，日期 scale=1 负字距宽 50px，整块 4..118。
-constexpr int TIME_X0 = 2, TIME_X1 = 120;
-constexpr int TIME_Y0 = 0, TIME_Y1 = STATUS_H - 2;
-
-void draw_time(const struct tm *local)
-{
-    char buf[32];
-    int hh = local ? local->tm_hour : 9;
-    int mm = local ? local->tm_min : 41;
-    int year = local ? local->tm_year + 1900 : 2026;
-    int mon = local ? local->tm_mon + 1 : 11;
-    int day = local ? local->tm_mday : 24;
-    snprintf(buf, sizeof(buf), "%02d:%02d", hh, mm);
-    text12(6, 6, buf, 2);                  // 大字，绘制 y≈6..24
-    snprintf(buf, sizeof(buf), "%04d-%02d-%02d", year, mon, day);
-    text12(68, 10, buf, 1, -1);            // 小字，绘制 y≈10..22
-}
-
-// 电量（第 5 槽，含百分比文字）的局刷范围。
-constexpr int BATT_X1 = icon_cx(4) - 30;
-constexpr int BATT_X2 = W - 2;
-constexpr int BATT_Y0 = 8, BATT_Y1 = STATUS_H - 2;
-
-void draw_battery(int battery_percent)
-{
-    char pctbuf[12];
-    int pct = battery_percent < 0 ? 75 : battery_percent;
-    snprintf(pctbuf, sizeof(pctbuf), "%d%%", pct);
-    // 整组 = 电框含电极 28px + 间隔 3px + 百分比文字宽，按组宽居中到槽中心。
-    int group_w = 28 + 3 + text_width12(pctbuf);
-    int bx = icon_cx(4) - group_w / 2;
-    rect_frame(bx, 10, bx + 24, 22);
-    fill_rect(bx + 25, 14, bx + 27, 18);
-    int filled = (pct >= 75) ? 4 : (pct >= 50) ? 3 : (pct >= 25) ? 2 : (pct > 0) ? 1 : 0;
-    for (int k = 0; k < 4; ++k) {
-        int qx = bx + 2 + k * 5;
-        if (k < filled) fill_rect(qx, 12, qx + 3, 20);
-        else rect_frame(qx, 12, qx + 3, 20);
-    }
-    text12(bx + 31, 12, pctbuf);
-}
-
-// 温度（第 1 槽）、湿度（第 2 槽）、WiFi（第 3 槽）、蓝牙（第 4 槽）是可变数据，单独抽出供局刷。
-constexpr int ENV_X1 = icon_cx(0) - 24, ENV_X2 = icon_cx(1) + 28;
-constexpr int ENV_Y0 = 5, ENV_Y1 = STATUS_H - 2;
-constexpr int WIFI_X1 = icon_cx(2) - 12, WIFI_X2 = icon_cx(2) + 12;
-constexpr int WIFI_Y0 = 5, WIFI_Y1 = STATUS_H - 2;
-constexpr int BT_X1 = icon_cx(3) - 12, BT_X2 = icon_cx(3) + 12;
-constexpr int BT_Y0 = 5, BT_Y1 = STATUS_H - 2;
-
-// 画「18px 图标 + 文字」组，按整组墨宽居中到槽中心 cx。
-void draw_icon_text_group(const char *icon, const char *text, int cx)
-{
-    int group_w = 18 + 2 + text_width12(text);  // 图标 18 + 间隔 2 + 文字
-    int sx = cx - group_w / 2;
-    draw_icon(icon, sx, 7);
-    text12(sx + 20, 11, text);
-}
-
-void draw_env(float temperature, float humidity, bool sensor_ok)
-{
-    char tbuf[16], hbuf[16];
-    if (sensor_ok) {
-        snprintf(tbuf, sizeof(tbuf), "%.0f°C", temperature);
-        snprintf(hbuf, sizeof(hbuf), "%.0f%%", humidity);
-    } else {
-        snprintf(tbuf, sizeof(tbuf), "--°C");
-        snprintf(hbuf, sizeof(hbuf), "--%%");
-    }
-    draw_icon_text_group("thermometer_sun_18", tbuf, icon_cx(0));
-    draw_icon_text_group("droplets_18", hbuf, icon_cx(1));
-}
-
-// 蓝牙（第 5 格）：未连接用 bluetooth-off，已连接用 bluetooth，不再用圆点。
-void draw_bt_icon(bool connected)
-{
-    int cx = icon_cx(3);
-    draw_icon(connected ? "bluetooth_18" : "bluetooth_off_18", cx - 9, 7);
-}
-
-// WiFi（第 4 格）：未连接用 wifi-off，已连接用 wifi，不再用圆点。
-void draw_wifi_icon(bool connected)
-{
-    int cx = icon_cx(2);
-    draw_icon(connected ? "wifi_18" : "wifi_off_18", cx - 9, 7);
-}
-
-// 整条状态栏（首次全量构建时用）。
-void draw_status_bar(const struct tm *local, int battery_percent,
-                     float temperature, float humidity, bool sensor_ok,
-                     bool pad_ready, bool wifi_on)
-{
-    draw_time(local);
-    draw_env(temperature, humidity, sensor_ok);
-    draw_wifi_icon(wifi_on);
-    draw_bt_icon(pad_ready);
-    draw_battery(battery_percent);
-
-    // 3px 粗横线，与下方区隔
-    fill_rect(0, STATUS_H, W - 1, STATUS_H + 2);
-}
 
 void draw_title_bar()
 {
@@ -424,6 +384,75 @@ void weather_status_text(const struct tm *local, char *out, size_t cap)
     } else {
         snprintf(out, cap, "%s", kWeekdays[wday]);
     }
+}
+
+// 12px 文字按像素宽截断（按 UTF-8 码点切，不会切出半个汉字）。
+void fit_text12(char *dst, size_t cap, const char *src, int max_w)
+{
+    const char *p = src;
+    int w = 0;
+    size_t out = 0;
+    while (*p && out + 4 < cap) {
+        const char *start = p;
+        const uint32_t cp = utf8_next(&p);
+        const Glyph12Ref *g = find_glyph12(cp);
+        const int adv = g ? g->dw : 6;
+        if (w + adv > max_w) break;
+        w += adv;
+        const size_t n = (size_t)(p - start);
+        std::memcpy(dst + out, start, n);
+        out += n;
+    }
+    dst[out] = '\0';
+}
+
+// 音乐卡状态区：后台播放时显示 NOW PLAYING 和当前歌名。
+// 分隔线 y+78 与卡片底框 y+104 之间只有 26px：8px 小字放标签、
+// 12px 主字库放歌名，两行墨迹刚好不重叠。
+void draw_music_status(int y, int cx)
+{
+    // 歌名可能含内置子集没有的字。第一次画这张卡时挂 UI 固定字库
+    // （fusion_pixel_12.bin，12px），之后直接返回，不再重复 fopen。
+    static bool font_tried = false;
+    if (!font_tried) {
+        font_tried = true;
+        (void)book_font_ui_ready();
+    }
+
+    const MusicPlayerStatus st = music_player_status();
+    const char *label = st.state == MUSIC_PLAYING ? "NOW PLAYING"
+                        : st.state == MUSIC_PAUSED ? "PAUSED" : "MUSIC";
+    text8_center(cx, y + 80, label, -1);
+
+    char line[64];
+    if (st.state == MUSIC_STOPPED) {
+        // 没有会话就没有「正在播放」，退回歌单信息，别再挂着 NOW PLAYING。
+        // 还没扫过卡时 count=0，显示「未播放」而不是「无歌曲」，
+        // 免得没进过音乐页就误报卡里没歌。
+        if (st.count > 0) std::snprintf(line, sizeof(line), "共 %d 首", st.count);
+        else std::snprintf(line, sizeof(line), "未播放");
+    } else {
+        fit_text12(line, sizeof(line), st.title[0] ? st.title : "未知曲目",
+                   CARD_W - 10);
+    }
+    // 每张卡只在状态真的变了才重画，这条日志量很小，排查「后台还在放但卡片
+    // 不更新」时最直接。
+    ESP_LOGI(TAG, "music card: state=%d track=%d '%s'",
+             static_cast<int>(st.state), st.current, line);
+    text12_center(cx, y + 90, line);
+}
+
+// 今日阅读秒数：NVS 读一次缓存 5 秒，避免每秒一次 NVS 访问。
+uint32_t reading_today_seconds()
+{
+    static uint32_t cached = 0;
+    static int64_t next_us = 0;
+    const int64_t now = esp_timer_get_time();
+    if (now >= next_us) {
+        cached = book_store_today_reading_seconds();
+        next_us = now + 5000000;
+    }
+    return cached;
 }
 
 void draw_card(int i, const struct tm *local, bool selected)
@@ -477,22 +506,22 @@ void draw_card(int i, const struct tm *local, bool selected)
             if (k < done) fill_rect(bx, y + 84, bx + 6, y + 90);
             else rect_frame(bx, y + 84, bx + 6, y + 90);
         }
-    } else if (i == 2) {  // games
-        text12_center(cx, y + 83, "HI 12480");
-    } else if (i == 3) {  // reading
-        text12(x + 8, y + 83, "38%");
-        for (int k = 0; k < 6; ++k) {
-            int bx = x + 36 + k * 8;
-            if (k < 2) fill_rect(bx, y + 84, bx + 6, y + 90);
-            else rect_frame(bx, y + 84, bx + 6, y + 90);
-        }
+    } else if (i == 2) {  // games：今日游玩时长
+        // 卡片内宽只有 88px。「今日游玩20min」按 12px 量出来 81px，左右只剩
+        // 3px，贴着边框；换成三字的「已游玩」正好和阅读卡「已阅读25min」
+        // 同宽（69px），两张卡的状态行看起来是一对。
+        const int minutes =
+            static_cast<int>(game_history_today_seconds() / 60);
+        char line[32];
+        snprintf(line, sizeof(line), "已游玩%dmin", minutes);
+        text12_center(cx, y + 83, line);
+    } else if (i == 3) {  // reading：今日阅读时长，单行「已阅读25min」
+        const int minutes = static_cast<int>(reading_today_seconds() / 60);
+        char line[32];
+        snprintf(line, sizeof(line), "已阅读%dmin", minutes);
+        text12_center(cx, y + 83, line);
     } else if (i == 4) {  // music
-        text12_center(cx, y + 81, "NOW PLAYING", -1);
-        const int heights[9] = {3, 5, 8, 4, 9, 6, 3, 8, 5};
-        for (int k = 0; k < 9; ++k) {
-            int bx = x + 18 + k * 7;
-            fill_rect(bx, y + 101 - heights[k], bx + 4, y + 101);
-        }
+        draw_music_status(y, cx);
     } else if (i == 5) {  // news
         text12_center(cx, y + 83, "12 NEW");
     } else if (i == 6) {  // ai
@@ -570,8 +599,15 @@ void redraw(const struct tm *local, int battery_percent)
                                                      nullptr, nullptr);
     const bool pad_ready = pad_state() == PAD_STATE_READY;
     fill_rect(0, 0, W - 1, H - 1, false);  // 全局白底
-    draw_status_bar(local, battery_percent, temperature, humidity, sensor_ok,
-                    pad_ready, wifi_connected());
+    StatusBarData sb;
+    sb.local = local;
+    sb.battery_percent = battery_percent;
+    sb.sensor_ok = sensor_ok;
+    sb.temperature = temperature;
+    sb.humidity = humidity;
+    sb.wifi_on = wifi_connected();
+    sb.pad_ready = pad_ready;
+    status_bar_draw(s_canvas, s_buf, sb);
     draw_title_bar();
     for (int i = 0; i < 8; ++i) draw_card(i, local, i == s_selection);
     draw_bottom_bar();
@@ -689,6 +725,9 @@ bool update_main_menu(const struct tm *local, int battery_percent)
     static int last_wifi = -1;
     static int last_pomo_key = -1;
     static char last_weather_status[24] = "";
+    static char last_music_key[160] = "";
+    static char last_read_key[32] = "";
+    static char last_game_key[32] = "";
 
     char time_key[64];
     snprintf(time_key, sizeof(time_key), "%04d%02d%02d%02d%02d",
@@ -720,6 +759,28 @@ bool update_main_menu(const struct tm *local, int battery_percent)
     const int pomo_key = static_cast<int>(snap.phase) * 100 + done;
     const bool pomo_changed = pomo_key != last_pomo_key;
 
+    // 音乐卡：后台播放的歌名/播放状态一变就局刷这张卡。
+    // 比的是实际要显示的字段，而不是播放器 version —— version 每秒都在涨
+    // （进度用），拿它判脏会让这张卡每秒重画一次。
+    const MusicPlayerStatus music = music_player_status();
+    char music_key[160];
+    snprintf(music_key, sizeof(music_key), "%d|%d|%d|%s",
+             static_cast<int>(music.state), music.current, music.count,
+             music.title);
+    const bool music_changed = std::strcmp(music_key, last_music_key) != 0;
+
+    // 阅读卡：书库本数不变，今日分钟只在离开阅读器时变，按这两个值判脏。
+    char read_key[32];
+    snprintf(read_key, sizeof(read_key), "%d",
+             static_cast<int>(reading_today_seconds() / 60));
+    const bool read_changed = std::strcmp(read_key, last_read_key) != 0;
+
+    // 游戏卡：今日游玩分钟只在退出游戏时变，按分钟判脏。
+    char game_key[32];
+    snprintf(game_key, sizeof(game_key), "%d",
+             static_cast<int>(game_history_today_seconds() / 60));
+    const bool game_changed = std::strcmp(game_key, last_game_key) != 0;
+
     // 天气卡片状态行（星期几 / 节气）按天变化，跨天重画卡片 0。
     // 这里直接比「实际要显示的文本」，而不是比日期数字：绘制函数在拿不到
     // 本地时间时画的是占位「周三」，只有比文本才能保证判定与画面一致。
@@ -734,41 +795,46 @@ bool update_main_menu(const struct tm *local, int battery_percent)
         std::strcmp(weather_status, last_weather_status) != 0;
 
     if (!time_changed && !pct_changed && !env_changed && !bt_changed &&
-        !wifi_changed && !pomo_changed && !date_changed) return false;
+        !wifi_changed && !pomo_changed && !date_changed && !music_changed &&
+        !read_changed && !game_changed)
+        return false;
 
     if (time_changed) {
         std::strncpy(last_time, time_key, sizeof(last_time) - 1);
-        fill_rect(TIME_X0, TIME_Y0, TIME_X1, TIME_Y1, false);
-        draw_time(local);
-        invalidate_rect(TIME_X0, TIME_Y0, TIME_X1, TIME_Y1);
+        status_bar_refresh_clock(s_canvas, s_buf, local);
     }
     if (env_changed) {
         std::strncpy(last_env, env_key, sizeof(last_env) - 1);
-        fill_rect(ENV_X1, ENV_Y0, ENV_X2, ENV_Y1, false);
-        draw_env(temperature, humidity, sensor_ok);
-        invalidate_rect(ENV_X1, ENV_Y0, ENV_X2, ENV_Y1);
+        status_bar_refresh_env(s_canvas, s_buf, sensor_ok,
+                               temperature, humidity);
     }
     if (bt_changed) {
         last_bt = pad_ready;
-        fill_rect(BT_X1, BT_Y0, BT_X2, BT_Y1, false);
-        draw_bt_icon(pad_ready != 0);
-        invalidate_rect(BT_X1, BT_Y0, BT_X2, BT_Y1);
+        status_bar_refresh_pad(s_canvas, s_buf, pad_ready != 0);
     }
     if (wifi_changed) {
         last_wifi = wifi_on;
-        fill_rect(WIFI_X1, WIFI_Y0, WIFI_X2, WIFI_Y1, false);
-        draw_wifi_icon(wifi_on != 0);
-        invalidate_rect(WIFI_X1, WIFI_Y0, WIFI_X2, WIFI_Y1);
+        status_bar_refresh_wifi(s_canvas, s_buf, wifi_on != 0);
     }
     if (pct_changed) {
         last_pct = battery_percent;
-        fill_rect(BATT_X1, BATT_Y0, BATT_X2, BATT_Y1, false);
-        draw_battery(battery_percent);
-        invalidate_rect(BATT_X1, BATT_Y0, BATT_X2, BATT_Y1);
+        status_bar_refresh_battery(s_canvas, s_buf, battery_percent);
     }
     if (pomo_changed) {
         last_pomo_key = pomo_key;
         redraw_card(1, s_selection == 1);
+    }
+    if (music_changed) {
+        std::strncpy(last_music_key, music_key, sizeof(last_music_key) - 1);
+        redraw_card(4, s_selection == 4);
+    }
+    if (read_changed) {
+        std::strncpy(last_read_key, read_key, sizeof(last_read_key) - 1);
+        redraw_card(3, s_selection == 3);
+    }
+    if (game_changed) {
+        std::strncpy(last_game_key, game_key, sizeof(last_game_key) - 1);
+        redraw_card(2, s_selection == 2);
     }
     if (date_changed) {
         std::strncpy(last_weather_status, weather_status,

@@ -31,6 +31,8 @@ alignas(CodecPort) unsigned char s_audio_codec_storage[sizeof(CodecPort)] = {};
 CodecPort *s_audio_codec = nullptr;
 std::atomic<bool> s_audio_codec_present{false};
 AtomicOwnershipGate s_audio_playing_gate;
+// 后台音乐注册的让位回调，没注册时为 nullptr（等价于「没人占用」）。
+std::atomic<AudioBackgroundYieldFn> s_background_yield{nullptr};
 constexpr gpio_num_t kAudioMclkGpio = GPIO_NUM_16;
 constexpr gpio_num_t kAudioBclkGpio = GPIO_NUM_9;
 constexpr gpio_num_t kAudioWsGpio = GPIO_NUM_45;
@@ -103,6 +105,19 @@ void audio_clear_playing()
 bool is_audio_playing()
 {
     return s_audio_playing_gate.active();
+}
+
+void audio_set_background_yield(AudioBackgroundYieldFn fn)
+{
+    s_background_yield.store(fn, std::memory_order_release);
+}
+
+bool audio_yield_background_playback(uint32_t timeout_ms)
+{
+    const AudioBackgroundYieldFn fn =
+        s_background_yield.load(std::memory_order_acquire);
+    if (!fn) return true;
+    return fn(timeout_ms);
 }
 
 bool wait_for_audio_playback_idle(uint32_t timeout_ms,

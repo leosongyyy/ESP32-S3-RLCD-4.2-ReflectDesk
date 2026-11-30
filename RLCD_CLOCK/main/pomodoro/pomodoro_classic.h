@@ -40,6 +40,9 @@ constexpr uint32_t kClassicEvToday = 1u << 1;      // 今日完成数变化
 constexpr uint32_t kClassicEvMode = 1u << 2;       // 阶段/选中变化
 constexpr uint32_t kClassicEvStats = 1u << 3;      // 累计/中断变化
 constexpr uint32_t kClassicEvNext = 1u << 4;       // 下一阶段预告变化
+// 阶段自然走完并自动进入下一阶段（区别于手动切 MODE）。
+// 上层拿这一位去放提醒音，所以手动切模式不会响。
+constexpr uint32_t kClassicEvPhaseSwitch = 1u << 5;
 
 // 启动时调用一次：读 NVS，做跨天清零。
 void classic_init();

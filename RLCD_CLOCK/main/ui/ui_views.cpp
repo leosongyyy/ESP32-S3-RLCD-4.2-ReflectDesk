@@ -34,11 +34,13 @@
 #include "ui_info_page_state_internal.h"
 #include "ui_loop_schedule.h"
 #include "ui_main_menu.h"
+#include "ui_music.h"
+#include "music/music_player.h"
 #include "ui_pomodoro.h"
 #include "ui_reading.h"
 #include "pomodoro/pomodoro_classic.h"
 #include "ui_runtime_schedule.h"
-#include "ui_setup_status.h"
+#include "ui_setup_dialog.h"
 #include "ui_status_refresh_policy.h"
 #include "ui_settings_activity_state.h"
 #include "ui_settings_feedback.h"
@@ -58,6 +60,9 @@ constexpr int kUiInfoPageOtaFallbackPollMs = 1000;
 constexpr int kUiNetworkDiagRunningFallbackMs = 1000;
 constexpr int kUiNetworkDiagIdleFallbackMs = 500;
 constexpr int kUiPostPageSwitchPollMs = 250;
+// 配网弹窗期间设置页的等待上限：SSID / 获取到的 IP 要能跟着变，
+// 不能让 UI 在设置页分支里一觉睡到 30 秒超时。
+constexpr int kUiSetupDialogPollMs = 500;
 constexpr int kUiLvglLockTimeoutMs = 80;
 constexpr EventBits_t kUiWeatherNetworkStatusBits =
     kWifiConnectedBit | kWeatherReadyBit;
@@ -73,6 +78,7 @@ enum class VisibleAuxiliaryPage {
     kMainMenu,
     kPomodoro,
     kReading,
+    kMusic,
 };
 
 static_assert(kUiInfoPageOtaFallbackPollMs > 0,
@@ -155,6 +161,11 @@ void ui_task(void *)
     uint32_t reading_last_version = 0;
     int reading_last_min = -1;
     int reading_last_batt = -999;
+    // 音乐页：播放器状态版本，变化时刷新动态区（进度/曲目/音量/控制状态）。
+    uint32_t music_last_version = 0;
+    // 音乐页（静态展示）：只在首次进入和状态栏分钟/电量变化时重画。
+    int music_last_min = -1;
+    int music_last_batt = -999;
     regular_app_task_mark_ready(RegularAppTaskId::kUi);
 
     for (;;) {
@@ -193,7 +204,8 @@ void ui_task(void *)
                 battery_snapshot_valid = true;
             }
         }
-        if (!battery.low_battery_mode && !runtime_surfaces.setup_portal_active) {
+        if (!battery.low_battery_mode &&
+            !runtime_surfaces.service_dialog_active()) {
             ensure_active_work_page_enabled();
         }
         int active_page = active_work_page_load();
@@ -203,7 +215,7 @@ void ui_task(void *)
         if (ui_weather_network_status_required(
                 active_page == kWorkPageWeatherClock,
                 battery.low_battery_mode,
-                runtime_surfaces.setup_portal_active)) {
+                runtime_surfaces.service_dialog_active())) {
             weather_network_bits = static_cast<uint32_t>(
                 app_event_group_get_bits() & kUiWeatherNetworkStatusBits);
         }
@@ -235,7 +247,7 @@ void ui_task(void *)
             kBatteryChargingAnimationStopPercent,
             active_page,
             kWorkPageCount,
-            runtime_surfaces.setup_portal_active,
+            runtime_surfaces.service_dialog_active(),
             runtime_surfaces.auxiliary_page_requested(),
             is_tm_plausible(local),
             local.tm_sec,
@@ -259,10 +271,31 @@ void ui_task(void *)
             const bool guard_changed = game_page_guard_tick_ui();
             bool refresh_now = guard_changed;
 
+            // 配网弹窗：叠在 lv_layer_top() 上，背景页面照常显示。
+            // 显隐与内容都在这里统一处理，下面每个页面分支（主菜单 / 音乐 /
+            // 番茄钟 / 阅读 / 时钟 / 设置）都会被它盖住一层。低电量模式不弹，
+            // 那时屏幕只留省电界面。
+            const bool service_dialog_on =
+                runtime_surfaces.service_dialog_active() &&
+                !battery.low_battery_mode;
+            // 配网与文件服务共用同一块弹窗 canvas，按当前激活的服务切内容。
+            const SetupDialogKind dialog_kind =
+                runtime_surfaces.setup_portal_active
+                    ? SetupDialogKind::kSetupPortal
+                    : SetupDialogKind::kFileService;
+            set_setup_dialog_kind(dialog_kind);
+            if (service_dialog_on != setup_panel_visible) {
+                set_setup_dialog_visible(service_dialog_on);
+                setup_panel_visible = service_dialog_on;
+                refresh_now = true;
+            }
+            if (service_dialog_on && update_setup_dialog()) {
+                refresh_now = true;
+            }
+
             // 主菜单主页：独占这一帧，画好时间/电量后进入等待。
             // 选模块后由输入任务 main_menu_hide() + notify 唤醒，回到工作页流程。
-            if (main_menu_shown() && !battery.low_battery_mode &&
-                !runtime_surfaces.setup_portal_active) {
+            if (main_menu_shown() && !battery.low_battery_mode) {
                 // 主菜单常驻时拉起手柄服务并保持可见：pad service 在可见期间
                 // 会自动 pad_start() 扫描并回连已绑定的手柄，状态栏蓝牙圆点
                 // 随 pad_state 变亮。离开主菜单后由服务自身的宽限超时停扫省电。
@@ -285,11 +318,53 @@ void ui_task(void *)
                 continue;
             }
 
+            // 音乐页（静态展示）：独占这一帧。首帧全量绘制一次，
+            // 之后只在状态栏分钟/电量变化时局刷。输入任务通过 music_hide() 退出。
+            if (music_shown() && !battery.low_battery_mode) {
+                pad_service_ensure();
+                pad_service_notify_visible();
+                build_music_ui();
+                if (music_root() &&
+                    visible_auxiliary_page != VisibleAuxiliaryPage::kMusic) {
+                    show_page(music_root());
+                    visible_auxiliary_page = VisibleAuxiliaryPage::kMusic;
+                    music_last_min = -1;
+                    music_last_batt = -999;
+                }
+                const int music_battery = battery_snapshot_valid ? battery.percent : -1;
+                if (music_last_min == -1) {
+                    // 首帧：整页绘制（含中文字库加载）。
+                    music_redraw_all(cached_local_valid ? &local : nullptr, music_battery);
+                    if (cached_local_valid) music_last_min = local.tm_min;
+                    music_last_batt = music_battery;
+                    music_last_version = music_refresh_player(0xFFFFFFFF);  // 同步当前版本
+                    refresh_now = true;
+                } else {
+                    // 播放器动态区（进度/曲目/播放状态/音量）随版本变化局刷。
+                    if (music_refresh_player(music_last_version) != music_last_version) {
+                        music_last_version = music_player_status().version;
+                        refresh_now = true;
+                    }
+                    if ((cached_local_valid && local.tm_min != music_last_min) ||
+                        (music_battery >= 0 && music_battery != music_last_batt)) {
+                        // 状态栏时间/电量变化：只擦状态栏那一条，避免整屏闪烁。
+                        music_refresh_status_bar(cached_local_valid ? &local : nullptr,
+                                                 music_battery);
+                        if (cached_local_valid) music_last_min = local.tm_min;
+                        music_last_batt = music_battery;
+                        refresh_now = true;
+                    }
+                }
+                if (refresh_now) lv_refr_now(nullptr);
+                Lvgl_unlock();
+                (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+                continue;
+            }
+
             // 番茄钟页：与主菜单一样独占这一帧。每秒推进计时并按事件局刷，
             // 手柄 A/上下键通过 notify_ui_task() 立即唤醒，B/LB+RB 由输入任务
             // 调 pomodoro_hide() 退出。计时基准是单调时钟，B 返回后数据继续走。
-            if (pomodoro_shown() && !battery.low_battery_mode &&
-                !runtime_surfaces.setup_portal_active) {
+            if (pomodoro_shown() && !battery.low_battery_mode) {
                 // 番茄钟也需要手柄操作（A/上下/返回），必须像主菜单一样
                 // 每帧拉起并保持 BLE 手柄服务可见，否则宽限期后 pad_stop()
                 // 断连，手柄按键全部失效。
@@ -315,6 +390,11 @@ void ui_task(void *)
                 if (second_due) {
                     events = classic_tick(now_us, now);
                     pomodoro_last_tick_us = now_us;
+                    // 阶段自然走完（专注→休息、休息→专注）时用设置里的
+                    // 提示音色连响三声。这里只起个播放任务，不阻塞 UI。
+                    if (events & kClassicEvPhaseSwitch) {
+                        request_pomodoro_phase_chime();
+                    }
                 }
                 // 每次都取快照：手柄 A/上下键可能刚改了 MODE/运行状态。
                 classic_get_snapshot(&pomodoro_snap);
@@ -374,8 +454,7 @@ void ui_task(void *)
             // 阅读模块：书库与正文共用一张 canvas，状态（视图/选中/页码）
             // 由输入任务改动后 bump 版本号，这里发现版本变化就整页重画。
             // 状态栏按分钟/电量单独局刷。
-            if (reading_shown() && !battery.low_battery_mode &&
-                !runtime_surfaces.setup_portal_active) {
+            if (reading_shown() && !battery.low_battery_mode) {
                 // 与主菜单、番茄钟一样，每帧保活 BLE 手柄服务，
                 // 否则宽限期后 pad_stop() 断连，翻页键全部失效。
                 pad_service_ensure();
@@ -444,7 +523,6 @@ void ui_task(void *)
                 }
                 active_page = active_work_page_load();
                 visible_work_page = active_page;
-                setup_panel_visible = false;
                 low_mode_visible = battery.low_battery_mode;
                 apply_clock_mode_visibility(false,
                                             battery.low_battery_mode);
@@ -469,6 +547,12 @@ void ui_task(void *)
             // 从阅读模块退出后恢复工作页。
             if (visible_auxiliary_page == VisibleAuxiliaryPage::kReading &&
                 !reading_shown()) {
+                visible_auxiliary_page = VisibleAuxiliaryPage::kNone;
+                restore_active_work_page_after_aux(false);
+            }
+            // 从音乐页退出后恢复工作页。
+            if (visible_auxiliary_page == VisibleAuxiliaryPage::kMusic &&
+                !music_shown()) {
                 visible_auxiliary_page = VisibleAuxiliaryPage::kNone;
                 restore_active_work_page_after_aux(false);
             }
@@ -511,9 +595,8 @@ void ui_task(void *)
                 active_page = kWorkPageWeatherClock;
                 show_active_work_page();
                 visible_work_page = kWorkPageWeatherClock;
-                setup_panel_visible = false;
                 low_mode_visible = battery.low_battery_mode;
-                apply_clock_mode_visibility(runtime_surfaces.setup_portal_active,
+                apply_clock_mode_visibility(runtime_surfaces.service_dialog_active(),
                                             battery.low_battery_mode);
                 update_alert_pill(false,
                                   0,
@@ -622,7 +705,6 @@ void ui_task(void *)
                 if (visible_auxiliary_page !=
                     VisibleAuxiliaryPage::kSettings) {
                     show_settings_aux_page(visible_auxiliary_page);
-                    setup_panel_visible = false;
                     settings_changed = true;
                 }
                 uint32_t settings_action_seq = settings_activity_action_sequence();
@@ -660,16 +742,19 @@ void ui_task(void *)
                                           gpio_get_level(kKeyButtonGpio) == 0;
                     if (!settings_action_handled &&
                         !button_pressed &&
+                        // 服务弹窗（配网 / 文件服务）盖在设置页上时别把
+                        // 设置页超时踢掉，否则背景会中途跳回主菜单。
+                        !runtime_surfaces.service_dialog_active() &&
                         !is_settings_sync_busy() && !ota_flow_active() &&
                         ui_runtime_settings_timeout_elapsed(
                             timeout_activity.last_activity_tick) &&
                         settings_page_clear_if_activity_current(
                             timeout_activity)) {
                         ESP_LOGI(TAG, "%s", UI_SETTINGS_TIMEOUT_RETURN_LOG);
-                        if (settings_navigation_snapshot().page_order_mode) {
-                            active_work_page_store(first_enabled_work_page());
-                        }
                         reset_settings_navigation_state();
+                        // 超时退出与按键返回走同一条语义：回主菜单，
+                        // 不要落到「辅助页之前的工作页」（天气时钟）。
+                        main_menu_show();
                         settings_requested = false;
                         runtime_surfaces.settings_requested = false;
                     }
@@ -701,11 +786,16 @@ void ui_task(void *)
                     wait_input.ota_updating = ota_timing.state == kOtaUpdating;
                     wait_input.ota_status_hold_set =
                         ota_timing.status_hold_set;
-                    const TickType_t settings_wait =
+                    TickType_t settings_wait =
                         static_cast<TickType_t>(ui_settings_wait_ticks(
                             wait_input,
                             pdMS_TO_TICKS(kSettingsTimeoutMs),
                             pdMS_TO_TICKS(kOtaStatusMinIntervalMs)));
+                    if (runtime_surfaces.service_dialog_active()) {
+                        const TickType_t poll =
+                            pdMS_TO_TICKS(kUiSetupDialogPollMs);
+                        if (settings_wait > poll) settings_wait = poll;
+                    }
                     Lvgl_unlock();
                     (void)ulTaskNotifyTake(pdTRUE, settings_wait);
                     continue;
@@ -714,12 +804,16 @@ void ui_task(void *)
 
             if (visible_auxiliary_page == VisibleAuxiliaryPage::kSettings) {
                 visible_auxiliary_page = VisibleAuxiliaryPage::kNone;
-                restore_active_work_page_after_aux(false);
+                // 设置退出回主菜单时不要再把工作页画回来，否则会闪一帧天气时钟。
+                // 主菜单分支在循环开头接管，这里留空即可。
+                if (!main_menu_shown()) {
+                    restore_active_work_page_after_aux(false);
+                }
             }
 
             if (low_battery_resume_pending &&
                 !battery.low_battery_mode &&
-                !runtime_surfaces.setup_portal_active) {
+                !runtime_surfaces.service_dialog_active()) {
                 const int remembered_page = low_battery_resume_page;
                 const int resume_page = is_work_page_enabled(remembered_page)
                                             ? remembered_page
@@ -733,10 +827,10 @@ void ui_task(void *)
                          active_page,
                          remembered_page);
             }
-            if (battery.low_battery_mode || runtime_surfaces.setup_portal_active) {
-                if (active_page != kWorkPageWeatherClock) {
-                    active_work_page_store(kWorkPageWeatherClock);
-                }
+            // 配网改成弹窗后不再强切页面；只有低电量模式才回天气钟。
+            if (battery.low_battery_mode &&
+                active_page != kWorkPageWeatherClock) {
+                active_work_page_store(kWorkPageWeatherClock);
             }
             active_page = active_work_page_load();
             if (visible_work_page != active_page) {
@@ -749,7 +843,7 @@ void ui_task(void *)
                 invalidate_clock_date_draw_cache();
                 refresh_now = true;
             }
-            const bool setup_active_for_frame = runtime_surfaces.setup_portal_active;
+            const bool setup_active_for_frame = runtime_surfaces.service_dialog_active();
             const bool normal_mode_for_frame = !battery.low_battery_mode &&
                                                !setup_active_for_frame;
             const ActiveWorkPageState active_pages = active_work_page_state_for_mode(
@@ -819,12 +913,13 @@ void ui_task(void *)
             }
 
             if (status_due || battery_due || battery_blink_due || setup_due || mode_due) {
-                bool setup_active = runtime_surfaces.setup_portal_active;
+                const bool setup_active = runtime_surfaces.service_dialog_active();
                 bool content_changed = false;
-                if (setup_active != setup_panel_visible || mode_due) {
+                // 配网弹窗的显隐已在锁内开头统一处理，这里只切低电量模式的
+                // 页面显隐，不再改动 setup_panel_visible。
+                if (mode_due) {
                     apply_clock_mode_visibility(setup_active,
                                                 battery.low_battery_mode);
-                    setup_panel_visible = setup_active;
                     low_mode_visible = battery.low_battery_mode;
                     status_due = true;
                     sensor_status_due = true;
@@ -839,10 +934,7 @@ void ui_task(void *)
                     alert_index = -1;
                     refresh_now = true;
                 }
-                if (setup_active) {
-                    content_changed |= update_setup_status_panel();
-                }
-                if (!setup_active && !battery.low_battery_mode && active_pages.weather_clock) {
+                if (!battery.low_battery_mode && active_pages.weather_clock) {
                     content_changed |= update_weather_clock_network_status(
                         current_status_snapshot.weather_network_bits);
                 }

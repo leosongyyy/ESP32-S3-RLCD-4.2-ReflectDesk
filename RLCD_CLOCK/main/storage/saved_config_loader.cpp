@@ -93,33 +93,25 @@ constexpr bool nvs_u8_to_bool(uint8_t value)
     return value != 0;
 }
 
+constexpr uint8_t kAllWorkPageMask =
+    static_cast<uint8_t>((1U << kWorkPageCount) - 1);
+
 bool apply_loaded_page_config(uint8_t page_mask,
                               const uint8_t *page_order,
                               bool have_page_order)
 {
-    const uint8_t online_mask = normalize_work_page_enabled_mask(page_mask);
-    // 调试期临时日志：把启动时算出来的页面启用掩码打出来。
-    // 「按 BOOT 翻页翻不到游戏页」这个问题只有这一行能定性 —— 掩码里
-    // 第 6 位（kWorkPageGameBoy）没有，就说明是配置迁移没把它带上。
-    // 验证完必须删掉。
-    {
-        static const char *kTag = "PageCfg";
-        uint8_t enabled[8] = {0};
-        int n = 0;
-        for (int p = 0; p < kWorkPageCount; ++p) {
-            if ((online_mask & static_cast<uint8_t>(1U << p)) != 0) {
-                enabled[n++] = static_cast<uint8_t>(p);
-            }
-        }
-        ESP_LOGI(kTag,
-                 "raw_mask=0x%02x online_mask=0x%02x game_enabled=%d "
-                 "offline=%d enabled=%d,%d,%d,%d,%d,%d,%d,%d",
-                 page_mask, online_mask,
-                 (online_mask & static_cast<uint8_t>(1U << kWorkPageGameBoy)) != 0,
-                 (int)offline_mode_enabled_load(),
-                 enabled[0], enabled[1], enabled[2], enabled[3],
-                 enabled[4], enabled[5], enabled[6], enabled[7]);
-    }
+    // 设置里的「页面开关」已经整块删掉，天气时钟和游戏页都常开。
+    // 老设备的 NVS 里可能还留着「游戏关」的掩码，读出来是 0x01；
+    // 这里统一补成全部启用，否则游戏页永远不出现，而菜单里已经没有
+    // 任何地方能把它打开。存储层的键与结构都不动，只矫正运行值。
+    const uint8_t online_mask = static_cast<uint8_t>(
+        normalize_work_page_enabled_mask(page_mask) | kAllWorkPageMask);
+    // 一行开机诊断：页面开关出问题（设置里开着、重启后又变回去，或者从主菜单
+    // 进去被弹回天气时钟页）时，这是唯一能看出掩码到底被读成什么的现场证据。
+    // loaded 是换算到现行布局后的值，online 是再补上「天气时钟永远启用」之后的值。
+    ESP_LOGI("PageCfg", "loaded=0x%02x online=0x%02x game_enabled=%d",
+             page_mask, online_mask,
+             (online_mask & static_cast<uint8_t>(1U << kWorkPageGameBoy)) != 0);
     work_page_enabled_mask_store(online_mask);
     if (have_page_order && page_order) {
         work_page_order_replace(page_order, kWorkPageCount);

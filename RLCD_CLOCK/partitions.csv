@@ -1,14 +1,15 @@
 # Name,   Type, SubType, Offset,   Size,     Flags
 # Note: if you have increased the bootloader size, make sure to update the offsets to avoid overlap
-# 布局说明（Phase 2 冻结，不再改动）：
-#   ota_0 0x0020000..0x0620000 (6MB)
-#   ota_1 0x0620000..0x0C20000 (6MB)
-#   assets        0x0C20000..0x0E20000 (2MB，用户自定义图库，不可缩)
-#   roms          0x0E20000..0x1000000 (1.875MB，FATFS，挂载点 /roms)
+# 布局说明：
+#   OTA 功能已从代码移除，删除冗余的 ota_1 槽位，唯一应用分区扩到 12MB。
+#   保留 ota_0 槽位名是为了兼容设备上已有的引导标记（otadata 指向 ota_0），
+#   避免改 factory 导致旧 bootloader 找不到槽位；空间收益完全一样。
+#   app          0x0020000..0x0C20000 (12MB)
+#   assets       0x0C20000..0x0E20000 (2MB，用户自定义图库，不可缩)
+#   roms         0x0E20000..0x1000000 (1.875MB，FATFS，挂载点 /roms)
 nvs,      data, nvs,     0x9000,   0x6000,
 otadata,  data, ota,     0xf000,   0x2000,
 phy_init, data, phy,     0x11000,  0x1000,
-ota_0,    app,  ota_0,   0x20000,  0x600000,
-ota_1,    app,  ota_1,   0x620000, 0x600000,
+ota_0,    app,  ota_0,   0x20000,  0xC00000,
 assets,   data, 0x40,    0xC20000, 0x200000,
 roms,     data, fat,     0xE20000, 0x1E0000,

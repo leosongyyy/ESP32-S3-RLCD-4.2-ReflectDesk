@@ -56,7 +56,8 @@
 | 卡片 | 说明 |
 |---|---|
 | 天气时钟 / 番茄钟 / 游戏 / 阅读 | 已进入对应工作页，番茄钟与游戏页见下节 |
-| 音乐 / 新闻 / AI 助手 | 占位卡片，暂未接入功能，选中后留在主页 |
+| 音乐 | 已进入音乐工作页，操作见下节 |
+| 新闻 / AI 助手 | 占位卡片，暂未接入功能，选中后留在主页 |
 | 设置 | 进入设置页，可开关页面、排序、配网等 |
 
 天气时钟卡片的下方一行显示当天星期（周一到周日），当天如逢二十四节气则追加节气名，例如「周三 春分」。跨天自动更新，不走全屏刷新。
@@ -198,6 +199,27 @@ python3 RLCD_CLOCK/tools/gen_sd_font.py \
 
 `RLCD_CLOCK/tests/reading_preview.py` 可以用同一份字库离线渲染一页，检查排版密度与字形；
 `RLCD_CLOCK/tests/reading_panel_preview.py` 用来预览目录弹层和正文底栏的版式。
+
+## 音乐工作页
+
+从主菜单进入，播放 TF 卡 `/music` 目录下的音频。退出页面不停播，歌继续在后台放，主菜单的音乐卡显示 NOW PLAYING；暂停超过 5 分钟或歌单放完时播放器自己释放音频资源。
+
+### 操作
+
+| 场景 | 操作 | 效果 |
+|---|---|---|
+| 音乐 | 物理 BOOT 单击 | 播放 / 暂停 |
+| 音乐 | 物理 BOOT 双击 | 下一曲 |
+| 音乐 | 物理 KEY 单击 | 回主菜单（不停播） |
+| 音乐 | 手柄 A | 播放 / 暂停 |
+| 音乐 | 手柄 左 / 右 | 上一曲 / 下一曲 |
+| 音乐 | 手柄 上 / 下 | 音量 + / - |
+| 音乐 | 手柄 START | 循环模式 |
+| 音乐 | 手柄 SELECT | 随机播放 |
+| 音乐 | 手柄 B 短按 | 回主菜单（不停播） |
+| 音乐 | 手柄 B 按住 800ms | 停播并释放音频资源，回主菜单 |
+
+BOOT 的单击要等双击窗口（300ms）过去才生效，双击的第二下按下时立即切歌，所以不会先误触发一次播放 / 暂停。面板只有两个键，停播没往实体键上塞，留给手柄 B 长按。
 
 ## 游戏工作页
 
@@ -356,14 +378,17 @@ Game Boy 原机是 4 级灰度，而这块面板只有纯黑纯白两色，必�
   - `main/input/input_tasks.cpp`：实体键与手柄输入，含主菜单按键语义、全局手柄导航、LB/RB 肩键、番茄钟双击切 MODE 与双击重置。
   - `main/game/`：Game Boy 模拟器。内核 `peanut_gb.h` 与适配层 `peanut_gb_impl.c`、渲染 `gameboy_fb.cpp`、ROM 与存档 `gameboy_rom_store.cpp`、音频 `game_audio.cpp`、手柄 HID 解析 `gameboy_hid.c`、BLE 主机 `gameboy_pad_ble.c`、绑定 `gameboy_pad_bind.c`、生命周期 `gameboy_runtime.cpp`。
   - `main/game/engine_api.h`：引擎层对上层的唯一门面，由 `tools/check_deps.py` 在构建期校验依赖方向，UI 与输入层不得直连 `game/` 子头。
-  - `main/assets/`：Fusion Pixel 点阵字库与 Lucide 图标点阵 `menu_icons.h`。
+  - `main/ui/ui_pixel_text.cpp`：1bit canvas 上的 12px 中英混排（中文取 TF 卡全字库）与 8px 小字，游戏页与后续 canvas 页面共用。
+  - `main/game/game_history.cpp`：上次游玩时间与累计时长（NVS）。
+  - `main/assets/`：Fusion Pixel 点阵字库与图标点阵 `menu_icons.h`（模块卡 8 个图标来自 pixelarticons，状态栏与底栏来自 Lucide）。
   - `main/network/rom_upload.cpp`：配网页的 ROM 列表/上传/删除接口。
 - `RLCD_CLOCK/components/`：板级支持、显示、音频、资源和第三方组件。
   - `components/minigb_apu/`：Game Boy APU 模拟器组件。
 - `RLCD_CLOCK/simulator/`：SDL 页面预览生成器，`RLCD_CLOCK/tests/`：主机端单元测试与离线界面预览。
   - `tests/mainmenu_preview.py`：主菜单界面预览，与固件共用字体和图标点阵，生成的 `mainmenu_preview.png` 即本文档顶部配图。
   - `tests/pomodoro_preview.py`：番茄钟界面预览，生成的 `pomodoro_preview.png` 即番茄钟章节配图。
-  - `tests/lucide_raster.py`、`tests/pixel_font.py`：Lucide 图标栅格化与 Fusion Pixel 字体渲染，预览和固件共用。
+  - `tests/game_preview.py`：游戏页（封面位 + ROM 列表 + 上次游玩）版式预览，可载入 TF 卡全字库按真实 ROM 名出图。
+  - `tests/lucide_raster.py`、`tests/pixel_font.py`：Lucide 描边图标与 pixelarticons 像素图标栅格化、Fusion Pixel 字体渲染，预览和固件共用。
 - `RLCD_CLOCK/tools/gen_menu_icons.py`、`tools/gen_pixel_font.py`：从 SVG / BDF 生成 C 点阵头文件。
 - `RLCD_CLOCK/tools/gen_pomodoro_icons.py`：从番茄 SVG 生成番茄钟空心/实心图标点阵头文件 `main/assets/pomodoro_icons.h`。
 - `RLCD_CLOCK/tools/check_deps.py`：构建期依赖方向守卫。

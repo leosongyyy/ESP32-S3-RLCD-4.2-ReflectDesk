@@ -8,7 +8,7 @@
 #include "ui_clock.h"
 #include "ui_draw_cache.h"
 #include "ui_page_state.h"
-#include "ui_setup_status.h"
+#include "ui_setup_dialog.h"
 #include "ui_time_calendar.h"
 
 namespace {
@@ -25,7 +25,7 @@ void clear_weather_clock_refs()
     clear_clock_weather_panel_object_refs();
     clear_clock_surface_object_refs();
     clear_lower_panel_object_refs();
-    clear_setup_status_object_refs();
+    clear_setup_dialog_object_refs();
 }
 
 void clear_ui_draw_cache_state()

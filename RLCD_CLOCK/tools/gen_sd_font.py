@@ -81,6 +81,10 @@ def main() -> None:
     ap.add_argument("--px", type=int, default=PX)
     args = ap.parse_args()
 
+    # 行高/基线按字号自适应（12px 时恰为 LINE_H=11 / ASCENT=9，
+    # 与浏览器端字体转换的口径一致：ascent=round(px*0.75)，line_h=px-1）。
+    line_h = args.px - 1
+    ascent = max(1, round(args.px * 0.75))
     font = ImageFont.truetype(args.ttf, args.px)
     entries = []
     blob = bytearray()
@@ -106,7 +110,7 @@ def main() -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("wb") as f:
         f.write(b"FPX1")
-        f.write(struct.pack("<HHHHI", len(entries), args.px, LINE_H, ASCENT, len(blob)))
+        f.write(struct.pack("<HHHHI", len(entries), args.px, line_h, ascent, len(blob)))
         for cp, off, w, h, xoff, ytop, dw in entries:
             f.write(struct.pack("<HIBBBBB", cp, off, w, h, xoff, ytop, dw))
         f.write(blob)

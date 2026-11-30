@@ -330,3 +330,27 @@ def render_filled_svg(path, size, threshold=128):
 def icon(name, size, **kw):
     """按图标名渲染，例如 icon('gamepad-2', 32)。"""
     return render_svg(ICON_DIR / (name + ".svg"), size, **kw)
+
+
+PIXELART_DIR = Path(__file__).resolve().parent / "icons" / "pixelart"
+
+
+def pixelart_icon(name, size, base=24, paper=255):
+    """pixelarticons（24x24 像素网格、纯填充路径）→ size x size 的 1bit 点阵。
+
+    这类图标的每个 path 坐标都是整数，图案本身就贴在像素格上，所以不能在
+    size/base 上直接做矢量缩放：34/24=1.417 倍会把 1px 的缝和齿吃掉，齿轮
+    糊成黑块、纸页中间断线。正确做法是先按 base（1 倍）出精确点阵，裁到
+    墨迹 bbox，再最近邻放大到统一长边并居中，结构一定完整、各图标视觉大小
+    也一致。预览与固件共用这份输出。
+    """
+    im = render_filled_svg(PIXELART_DIR / (name + ".svg"), base).convert("L")
+    bb = im.point(lambda p: 255 if p < 128 else 0).getbbox()
+    art = im.crop(bb) if bb else im
+    w, h = art.size
+    k = size / max(w, h)
+    nw, nh = max(1, round(w * k)), max(1, round(h * k))
+    art = art.resize((nw, nh), Image.NEAREST).convert("1")
+    canvas = Image.new("1", (size, size), paper)
+    canvas.paste(art, ((size - nw) // 2, (size - nh) // 2))
+    return canvas

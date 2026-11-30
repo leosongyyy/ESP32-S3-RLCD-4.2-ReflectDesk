@@ -1,15 +1,16 @@
 // 维护设置页 KEY 导航、返回状态和二次确认清理逻辑。
 #include "ui_settings_navigation.h"
 
-#include "active_work_page_state_internal.h"
 #include "app_tick_time.h"
+#include "file_service.h"
+#include "ui_main_menu.h"
+#include "ui_settings_content.h"
+#include "wifi_portal_state.h"
 #include "ui_settings_activity_state.h"
 #include "ui_settings_confirmation_state_internal.h"
 #include "ui_settings_feedback.h"
 #include "ui_settings_navigation_state_internal.h"
 #include "ui_task_notify.h"
-#include "ui_work_page_catalog.h"
-#include "work_page_ids.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -17,42 +18,26 @@
 #include <atomic>
 
 namespace {
+// 从组内退回主栏后，长按要再等一会儿才允许退出整页：
+// 用户连按两下长按时，第一下收组、第二下就整页退出了，很容易误退。
 std::atomic<TickType_t> s_settings_primary_exit_block_until{0};
-
 constexpr uint32_t kSettingsPrimaryExitBlockMs = 800;
-constexpr uint32_t kSettingsOrderExitFeedbackMs = 2500;
-constexpr const char *kSettingsOrderExitSavedFeedback = "页面顺序已保存";
 
 constexpr int clamp_selection_to_count(int selected, int count)
 {
     return count > 0 && selected >= 0 && selected < count ? selected : 0;
 }
 
-static_assert(kSettingsPrimaryExitBlockMs > 0, "settings primary exit block duration must be positive");
-static_assert(kSettingsOrderExitFeedbackMs > 0, "settings order exit feedback duration must be positive");
-static_assert(kSettingsOrderExitSavedFeedback[0] != '\0', "settings order saved feedback must not be empty");
-static_assert(clamp_selection_to_count(kWorkPageWeatherClock, kWorkPageCount) == kWorkPageWeatherClock &&
-                  clamp_selection_to_count(kWorkPageGameBoy, kWorkPageCount) == kWorkPageGameBoy,
-              "all work page indices must remain selectable in page toggle mode");
-static_assert(kSettingsPrimaryCount <= 256 && kSettingsSecondaryMaxCount <= 256 &&
-                  kWorkPageCount <= 256,
+static_assert(kSettingsPrimaryExitBlockMs > 0,
+              "settings primary exit block duration must be positive");
+static_assert(kSettingsPrimaryCount <= 256 && kSettingsItemCount <= 256,
               "settings navigation selections must fit in the atomic snapshot fields");
 } // namespace
 
 int settings_secondary_count(int primary)
 {
-    switch (primary) {
-    case kSettingsPrimaryNetwork:
-        return kNetworkSettingsSecondaryCount;
-    case kSettingsPrimarySound:
-        return kSoundSettingsSecondaryCount;
-    case kSettingsPrimaryDisplay:
-        return kDisplaySettingsSecondaryCount;
-    case kSettingsPrimarySystem:
-        return kSystemSettingsSecondaryCount;
-    default:
-        return 0;
-    }
+    // 每组项数的唯一真源在文案层；系统组 5 项，其余 4 项。
+    return settings_item_count(primary);
 }
 
 void reset_settings_confirmation()
@@ -64,8 +49,6 @@ void reset_settings_navigation_state()
 {
     SettingsNavigationSnapshot navigation = settings_navigation_snapshot();
     navigation.focus_secondary = false;
-    navigation.page_toggle_mode = false;
-    navigation.page_order_mode = false;
     settings_navigation_store(navigation);
     s_settings_primary_exit_block_until.store(0, std::memory_order_relaxed);
     reset_settings_confirmation();
@@ -99,38 +82,34 @@ int clamp_settings_primary(int primary)
 
 int clamp_settings_secondary(int primary, int selected)
 {
-    int count = settings_secondary_count(primary);
-    return clamp_selection_to_count(selected, count);
-}
-
-int clamp_settings_selection_for_mode(int primary, int selected, bool page_toggle_mode)
-{
-    if (!page_toggle_mode) {
-        return clamp_settings_secondary(primary, selected);
-    }
-    return clamp_selection_to_count(selected, kWorkPageCount);
+    return clamp_selection_to_count(selected, settings_secondary_count(primary));
 }
 
 void handle_settings_key_short()
 {
+    // 服务弹窗（配网 / 文件服务）盖在设置页上时按键一律不作数：
+    // 屏幕看不到，放行就会在背后悄悄改掉设置项。
+    if (setup_portal_active_load() || file_service_engaged_load()) {
+        return;
+    }
     settings_activity_record(xTaskGetTickCount());
     SettingsNavigationSnapshot navigation = settings_navigation_snapshot();
     int primary = clamp_settings_primary(navigation.primary_selection);
-    navigation.primary_selection = primary;
-    if (navigation.page_order_mode) {
-        navigation.page_order_selection =
-            next_enabled_work_page_order_index(navigation.page_order_selection);
-    } else if (navigation.page_toggle_mode) {
-        navigation.selection = (navigation.selection + 1) % kWorkPageCount;
-    } else if (navigation.focus_secondary) {
-        int count = settings_secondary_count(primary);
-        if (count > 0) {
-            navigation.selection =
-                (clamp_settings_secondary(primary, navigation.selection) + 1) % count;
-        }
-    } else {
-        navigation.primary_selection = (primary + 1) % kSettingsPrimaryCount;
+    if (!navigation.focus_secondary) {
+        // 光标还在左栏时，第一次按 KEY 落到当前组第一项。
+        navigation.focus_secondary = true;
         navigation.selection = 0;
+    } else {
+        // 条目之间连续走，走到本组最后一项就进下一组第一项，
+        // 最后一组走完回到第一组，整页是一个循环。
+        int selected =
+            clamp_settings_secondary(primary, navigation.selection) + 1;
+        if (selected >= settings_secondary_count(primary)) {
+            selected = 0;
+            primary = (primary + 1) % kSettingsPrimaryCount;
+        }
+        navigation.primary_selection = primary;
+        navigation.selection = selected;
     }
     settings_navigation_store(navigation);
     reset_settings_confirmation();
@@ -140,54 +119,42 @@ void handle_settings_key_short()
 
 void handle_settings_key_long()
 {
+    if (setup_portal_active_load() || file_service_engaged_load()) {
+        return;
+    }
     settings_activity_record(xTaskGetTickCount());
     SettingsNavigationSnapshot navigation = settings_navigation_snapshot();
-    if (navigation.page_order_mode) {
-        navigation.page_order_mode = false;
-        navigation.focus_secondary = true;
-        navigation.primary_selection = kSettingsPrimaryDisplay;
-        navigation.selection = kDisplaySettingsOrderItem;
-        settings_navigation_store(navigation);
-        active_work_page_store(first_enabled_work_page());
-        set_settings_feedback(kSettingsOrderExitSavedFeedback, kSettingsOrderExitFeedbackMs);
-        reset_settings_confirmation();
-        notify_ui_task();
-        return;
-    } else if (navigation.page_toggle_mode) {
-        navigation.page_toggle_mode = false;
-        navigation.focus_secondary = true;
-        navigation.primary_selection = kSettingsPrimaryDisplay;
-        navigation.selection = kDisplaySettingsPageSwitchItem;
-        settings_navigation_store(navigation);
-        reset_settings_confirmation();
-        clear_settings_feedback();
-        notify_ui_task();
-        return;
-    } else if (navigation.focus_secondary) {
+    navigation.primary_selection =
+        clamp_settings_primary(navigation.primary_selection);
+
+    if (navigation.focus_secondary) {
         navigation.focus_secondary = false;
         navigation.selection = 0;
         settings_navigation_store(navigation);
         s_settings_primary_exit_block_until.store(
             xTaskGetTickCount() + pdMS_TO_TICKS(kSettingsPrimaryExitBlockMs),
             std::memory_order_relaxed);
-    } else {
-        TickType_t now = xTaskGetTickCount();
-        const TickType_t exit_block_until =
-            s_settings_primary_exit_block_until.load(std::memory_order_relaxed);
-        if (exit_block_until != 0 &&
-            app_tick_deadline_pending(now, exit_block_until)) {
-            settings_activity_record(now);
-            notify_ui_task();
-            return;
-        }
-        s_settings_primary_exit_block_until.store(0, std::memory_order_relaxed);
-        settings_page_clear();
-        reset_settings_navigation_state();
+        reset_settings_confirmation();
         clear_settings_feedback();
         notify_ui_task();
         return;
     }
-    reset_settings_confirmation();
+
+    const TickType_t now = xTaskGetTickCount();
+    const TickType_t exit_block_until =
+        s_settings_primary_exit_block_until.load(std::memory_order_relaxed);
+    if (exit_block_until != 0 && app_tick_deadline_pending(now, exit_block_until)) {
+        settings_activity_record(now);
+        notify_ui_task();
+        return;
+    }
+    s_settings_primary_exit_block_until.store(0, std::memory_order_relaxed);
+    settings_page_clear();
+    // 设置只能从主菜单进，退出就该回主菜单。只清请求的话，
+    // 视图循环会按「恢复辅助页之前的工作页」退回天气时钟，
+    // 用户看到的是一按返回就跳进时间页。
+    main_menu_show();
+    reset_settings_navigation_state();
     clear_settings_feedback();
     notify_ui_task();
 }

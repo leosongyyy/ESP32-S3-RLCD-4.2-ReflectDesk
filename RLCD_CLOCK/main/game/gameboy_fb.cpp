@@ -14,8 +14,11 @@
 #include "gameboy_fb.h"
 
 #include "app_hardware.h"
+#include "book_font.h"
 #include "game_config.h"
 #include "gameboy_chrome.h"
+
+#include "assets/fusion_pixel_12_font.h"
 
 #include <esp_log.h>
 
@@ -433,23 +436,169 @@ void game_fb_fill_rect(int x0, int y0, int x1, int y1, bool white)
     }
 }
 
+// ------------------------------------------------------------- 角标上的 12px 文字
+//
+// 暂停角标盖在 GB 画面上，此刻整屏归门闸独占：不能调 LVGL，也用不了
+// ui_pixel_text —— 那个模块写的是 LVGL canvas 缓冲（400 步长），跟面板的
+// 「按列打包、75 字节一组」完全不是一回事。所以这里自带一条只够角标用的
+// 最小绘制通路：12px、scale=1、只画白墨。
+//
+// 字形口径与主菜单 / 游戏页一致：ASCII 取固件内置 fusion_pixel_12 子集，
+// 汉字取 TF 卡全字库。卡上字库不含 ASCII，这是 gen_sd_font.py 故意省的 30KB。
+// 游戏 ROM 就在卡上，能进游戏就一定有字库文件，所以中文这条路不会落空。
+namespace {
+
+constexpr int kAscent12 = 9;   // 行顶到大写顶部，与 ui_pixel_text 同一口径
+
+struct Glyph12 {
+    int w, h, xoff, ytop, dw, row_bytes;
+    const uint8_t *bits;
+    // 卡上 FPX1 的 ytop 相对行顶，内置子集的 yoff 相对基线，两套换算不同。
+    bool line_top;
+};
+
+Glyph12 s_glyph12;
+
+// 与 game_fb_fill_rect 同一套位映射，只是这里只点一个像素。
+void put_px(int x, int y, bool white)
+{
+    uint8_t *fb = app_display().RLCD_Framebuffer();
+    if (!fb || x < 0 || x >= kDisplayWidth || y < 0 || y >= kDisplayHeight) {
+        return;
+    }
+    const int inv_y = kDisplayHeight - 1 - y;
+    const int index = (x >> 1) * game_config::kPanelBytesPerColumn + (inv_y >> 2);
+    const int bit = 7 - (((inv_y & 3) << 1) | (x & 1));
+    if (white) {
+        fb[index] = (uint8_t)(fb[index] | (uint8_t)(1U << bit));
+    } else {
+        fb[index] = (uint8_t)(fb[index] & (uint8_t)~(1U << bit));
+    }
+}
+
+uint32_t next_cp(const char **p)
+{
+    const unsigned char *s = reinterpret_cast<const unsigned char *>(*p);
+    uint32_t cp = s[0];
+    int n = 1;
+    if (s[0] < 0x80) {
+        n = 1;
+    } else if ((s[0] & 0xE0) == 0xC0) {
+        cp = s[0] & 0x1F;
+        n = 2;
+    } else if ((s[0] & 0xF0) == 0xE0) {
+        cp = s[0] & 0x0F;
+        n = 3;
+    } else if ((s[0] & 0xF8) == 0xF0) {
+        cp = s[0] & 0x07;
+        n = 4;
+    }
+    for (int i = 1; i < n; ++i) {
+        cp = (cp << 6) | (s[i] & 0x3F);
+    }
+    *p = reinterpret_cast<const char *>(s + n);
+    return cp;
+}
+
+const Glyph12 *find_glyph12(uint32_t cp)
+{
+    if (cp >= 0x80 && book_font_ui_ready()) {
+        const BookGlyph *g = book_font_ui_glyph(cp);
+        if (g != nullptr && g->row_bytes > 0) {
+            s_glyph12 = {g->w, g->h, g->xoff, g->ytop, g->dw, g->row_bytes,
+                         g->bits, true};
+            return &s_glyph12;
+        }
+    }
+    int lo = 0;
+    int hi = FUSION_PIXEL_12_INDEX_COUNT - 1;
+    while (lo <= hi) {
+        const int mid = (lo + hi) / 2;
+        const uint32_t cur = fusion_pixel_12_index[mid].cp;
+        if (cur == cp) {
+            const fusion_pixel_12_glyph_t *b = &fusion_pixel_12_index[mid];
+            s_glyph12 = {b->w, b->h, b->xoff, b->yoff, b->dw, b->row_bytes,
+                         fusion_pixel_12_bits + b->off, false};
+            return &s_glyph12;
+        }
+        if (cur < cp) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    // 缺字返回 nullptr，调用方跳过并留出同样的步进，绝不画方框。
+    return nullptr;
+}
+
+int text12_width(const char *s)
+{
+    int w = 0;
+    const char *p = s;
+    while (*p != '\0') {
+        const Glyph12 *g = find_glyph12(next_cp(&p));
+        w += (g != nullptr) ? g->dw : 6;
+    }
+    return w;
+}
+
+// top = 行顶。inner 取 xoff，横向不做 scale —— 角标只用 1 倍字。
+void text12(int x, int top, const char *s)
+{
+    const char *p = s;
+    int cx = x;
+    while (*p != '\0') {
+        const Glyph12 *g = find_glyph12(next_cp(&p));
+        if (g == nullptr) {
+            cx += 6;
+            continue;
+        }
+        const int glyph_top = g->line_top
+                                  ? top + g->ytop
+                                  : (top + kAscent12) - (g->ytop + g->h);
+        for (int r = 0; r < g->h; ++r) {
+            for (int col = 0; col < g->w; ++col) {
+                const uint8_t byte = g->bits[r * g->row_bytes + col / 8];
+                if ((byte & (uint8_t)(1U << (7 - (col % 8)))) == 0) {
+                    continue;
+                }
+                put_px(cx + g->xoff + col, glyph_top + r, true);
+            }
+        }
+        cx += g->dw;
+    }
+}
+
+}  // namespace
+
 bool game_fb_draw_pause_badge(void)
 {
     if (!app_display().RLCD_Framebuffer()) {
         return false;
     }
-    // 居中 100x72 的黑底白框，里面两条竖杠 = 通用「暂停」符号。
-    // 不用字体：屏幕此刻归门闸独占，不能跨任务调 LVGL，画点位是唯一安全做法。
-    constexpr int kBoxX0 = 150;
-    constexpr int kBoxX1 = 249;
-    constexpr int kBoxY0 = 114;
-    constexpr int kBoxY1 = 185;
-    constexpr int kBarWidth = 14;
-    constexpr int kBarY0 = 126;
-    constexpr int kBarY1 = 173;
-    constexpr int kBarLeftX = kBoxX0 + 24;
-    constexpr int kBarRightX = kBoxX0 + 62;
+    // 卡上全字库没加载时补一次。游戏从卡上跑，字库文件必然存在；
+    // 真读不到也只是这行提示不出现，暂停符号照画，不能因此丢掉整个角标。
+    // 卡上全字库没加载时补一次（UI 固定实例 fusion_pixel_12.bin，12px）。
+    if (!book_font_ui_ready()) {
+        (void)book_font_ui_ready();
+    }
 
+    // 160x76 黑底白框：上面两条竖杠是通用暂停符号，下面一行 12px 提示。
+    // 提示里的 1.5 秒与 input_tasks.cpp 的 kGamepadExitHoldMs 必须一致，
+    // 改一处就要改另一处，否则用户按到 1.5 秒松手什么都不会发生。
+    constexpr int kBoxX0 = 120;
+    constexpr int kBoxX1 = 279;
+    constexpr int kBoxY0 = 110;
+    constexpr int kBoxY1 = 186;
+    constexpr int kBarWidth = 10;
+    constexpr int kBarY0 = 120;
+    constexpr int kBarY1 = 151;
+    constexpr int kBarLeftX = 182;    // 10 + 16 + 10 = 36 宽，围绕 x=200 居中
+    constexpr int kBarRightX = 208;
+    constexpr int kHintTop = 160;
+    constexpr const char *kHint = "按住双键 1.5 秒退出";
+
+    // 底框吃满整个区域，顺手把上一帧角标留下的字擦掉（角标是原地重画的）。
     game_fb_fill_rect(kBoxX0, kBoxY0, kBoxX1, kBoxY1, false);
     game_fb_fill_rect(kBarLeftX, kBarY0, kBarLeftX + kBarWidth - 1, kBarY1, true);
     game_fb_fill_rect(kBarRightX, kBarY0, kBarRightX + kBarWidth - 1, kBarY1, true);
@@ -458,6 +607,9 @@ bool game_fb_draw_pause_badge(void)
     game_fb_fill_rect(kBoxX0, kBoxY1 - 1, kBoxX1, kBoxY1, true);
     game_fb_fill_rect(kBoxX0, kBoxY0, kBoxX0 + 1, kBoxY1, true);
     game_fb_fill_rect(kBoxX1 - 1, kBoxY0, kBoxX1, kBoxY1, true);
+
+    text12((kDisplayWidth - text12_width(kHint)) / 2, kHintTop, kHint);
+
     s_frame_dirty = true;
     return true;
 }

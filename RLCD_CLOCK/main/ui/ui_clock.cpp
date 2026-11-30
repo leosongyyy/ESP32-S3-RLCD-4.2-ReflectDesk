@@ -18,7 +18,6 @@
 #include "ui_icons.h"
 #include "ui_page_state.h"
 #include "ui_progress.h"
-#include "ui_setup_status.h"
 #include "ui_status_gif.h"
 #include "ui_time_calendar.h"
 #include "ui_widgets.h"
@@ -116,7 +115,8 @@ void build_clock_ui()
         lv_obj_add_flag(surface.low_battery_icon_canvas, LV_OBJ_FLAG_HIDDEN);
     }
 
-    build_setup_status_panel(screen);
+    // 配网状态改成 lv_layer_top() 上的弹窗（ui_setup_dialog），
+    // 不再往时钟页里铺状态行。
 
     // 「时间与日历」整屏 canvas，即本页的全部日常 UI。
     build_time_calendar_page(screen);

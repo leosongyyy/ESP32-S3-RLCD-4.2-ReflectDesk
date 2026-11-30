@@ -4,15 +4,15 @@
 #include <atomic>
 
 namespace {
-std::atomic<bool> s_factory_reset_pending{false};
+std::atomic<bool> s_setup_portal_pending{false};
 std::atomic<bool> s_offline_disable_pending{false};
 std::atomic<bool> s_weather_city_clear_pending{false};
 
 std::atomic<bool> *confirmation_slot(SettingsConfirmation confirmation)
 {
     switch (confirmation) {
-    case SettingsConfirmation::kFactoryReset:
-        return &s_factory_reset_pending;
+    case SettingsConfirmation::kSetupPortal:
+        return &s_setup_portal_pending;
     case SettingsConfirmation::kOfflineDisable:
         return &s_offline_disable_pending;
     case SettingsConfirmation::kWeatherCityClear:
@@ -46,7 +46,7 @@ void settings_confirmation_clear(SettingsConfirmation confirmation)
 
 void settings_confirmation_clear_all()
 {
-    s_factory_reset_pending.store(false, std::memory_order_release);
+    s_setup_portal_pending.store(false, std::memory_order_release);
     s_offline_disable_pending.store(false, std::memory_order_release);
     s_weather_city_clear_pending.store(false, std::memory_order_release);
 }

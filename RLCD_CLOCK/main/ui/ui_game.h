@@ -1,4 +1,5 @@
-// 声明游戏工作页：idle 态 ROM 列表（LVGL）与运行态交给模拟器任务。
+// 声明游戏工作页：idle 态是 canvas 直绘的「封面位 + ROM 列表」版面
+// （与 tests/game_preview.py 同源），运行态把整屏交给模拟器任务。
 #pragma once
 
 #include <stdbool.h>

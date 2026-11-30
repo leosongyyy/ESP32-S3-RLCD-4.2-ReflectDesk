@@ -14,6 +14,7 @@
 #include "scoped_semaphore_lock.h"
 #include "setup_portal_control.h"
 #include "setup_portal_control_internal.h"
+#include "file_service.h"
 #include "wifi_driver_init_policy.h"
 #include "wifi_idle_stop_policy.h"
 #include "wifi_portal_dns.h"
@@ -692,10 +693,14 @@ static bool apply_station_config(bool reconnect)
 
 static void configure_wifi_power_save(bool enable_setup_portal)
 {
+    // 文件服务期间同样要关省电：MAX_MODEM 的休眠间隔会把上传吞吐拖垮。
+    const wifi_ps_type_t target_ps =
+        (enable_setup_portal || file_service_engaged_load())
+            ? WIFI_PS_NONE
+            : WIFI_PS_MAX_MODEM;
     esp_err_t err = ESP_FAIL;
     for (unsigned attempt = 0; attempt < kWifiPowerSaveAttempts; ++attempt) {
-        err = esp_wifi_set_ps(enable_setup_portal ? WIFI_PS_NONE
-                                                  : WIFI_PS_MAX_MODEM);
+        err = esp_wifi_set_ps(target_ps);
         if (err == ESP_OK) {
             return;
         }
@@ -1008,7 +1013,9 @@ static bool stop_wifi_radio_internal(WifiRadioStopAttempt attempt)
         ESP_LOGI(TAG, WIFI_STOP_SKIPPED_OTA_LOG);
         return false;
     }
-    if (setup_portal_active_load() && !force_setup_portal) {
+    if ((setup_portal_active_load() || file_service_engaged_load()) &&
+        !force_setup_portal) {
+        // 配网门户和文件服务都要求 Wi-Fi 常驻，非强制停机一律拒绝。
         return false;
     }
     if (!network_wifi_credentials_configured() && !explicit_stop_requested) {
@@ -1091,6 +1098,30 @@ void stop_wifi_radio(bool force_setup_portal)
     if (force_setup_portal && !stopped && setup_portal_active_load()) {
         (void)request_setup_portal_stop();
     }
+}
+
+void wifi_radio_set_power_save_for_file_service(bool file_service_active)
+{
+    if (!wifi_radio_on_load()) return;
+    ScopedSemaphoreLock lifecycle_lock(s_wifi_lifecycle_mutex);
+    if (!lifecycle_lock) {
+        ESP_LOGW(TAG, "%s", WIFI_LIFECYCLE_MUTEX_UNAVAILABLE_LOG);
+        return;
+    }
+    if (!wifi_radio_on_load()) return;
+    const wifi_ps_type_t target_ps =
+        file_service_active ? WIFI_PS_NONE : WIFI_PS_MAX_MODEM;
+    for (unsigned attempt = 0; attempt < kWifiPowerSaveAttempts; ++attempt) {
+        if (esp_wifi_set_ps(target_ps) == ESP_OK) {
+            ESP_LOGI(TAG, "file service Wi-Fi power save: %s",
+                     file_service_active ? "off" : "max modem");
+            return;
+        }
+        if (attempt + 1 < kWifiPowerSaveAttempts) {
+            vTaskDelay(kWifiPowerSaveRetryDelay);
+        }
+    }
+    ESP_LOGW(TAG, "file service power save switch failed");
 }
 
 WeatherWifiPerformanceGuard::WeatherWifiPerformanceGuard(bool enabled)
@@ -1178,6 +1209,7 @@ WifiRadioIdleStopResult service_wifi_radio_stop_when_idle()
     policy.requested = requested;
     policy.radio_on = true;
     policy.setup_portal_active = setup_portal_active_load();
+    policy.file_service_active = file_service_engaged_load();
     int ota_state = ota_runtime_state_load();
     policy.ota_active = ota_state == kOtaChecking || ota_state == kOtaUpdating;
     policy.network_lock_active = network_awake_lock_active();

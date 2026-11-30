@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "game_config.h"             // 几何 / 存储 / 调度常量（UI 排版要用）
+#include "game_history.h"            // 上次游玩 / 累计时长（游戏页底栏）
 #include "game_audio.h"              // 音量档位（ROM 列表页音量行）
 #include "gameboy_input.h"           // 本机/手柄按键合并入口
 #include "gameboy_pad.h"             // BLE 手柄状态与按键
