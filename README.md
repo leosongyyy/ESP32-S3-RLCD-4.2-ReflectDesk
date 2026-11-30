@@ -46,6 +46,7 @@ ReflectDesk 源自 [`wickenzh/ESP32-S3-RLCD-4.2`](https://github.com/wickenzh/ES
 
 - [简易用户手册](docs/User_zh.md) · [用户详细说明](docs/User_Detailed_zh.md)（刷机、配网、页面设置、故障处理）
 - [贡献指南](CONTRIBUTING.md) · [安全政策](SECURITY.md)
+- [AI agent 二次开发说明书](AGENTS.md)（架构约定、构建流程、踩坑清单，改代码前先读）
 - [第三方开源许可](THIRD_PARTY_NOTICES.md) · [项目许可证](LICENSE)
 - [最低功耗 Power Demo](docs/Power%20Demo/README.md) · [实机模拟预览](https://wickenzh.github.io/ESP32-S3-RLCD-4.2/#screens)
 

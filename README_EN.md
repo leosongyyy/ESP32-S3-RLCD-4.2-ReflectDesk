@@ -46,6 +46,7 @@ The UI is built mainly with **LVGL**; large clock digits, images, and curves use
 
 - [Quick user guide](docs/User_zh.md) · [Detailed user guide](docs/User_Detailed_zh.md) (flashing, provisioning, page settings, troubleshooting)
 - [Contributing guide](CONTRIBUTING.md) · [Security policy](SECURITY.md)
+- [AGENTS.md for AI agents](AGENTS.md) (architecture, build workflow, and pitfalls — read before changing code)
 - [Third-party notices](THIRD_PARTY_NOTICES.md) · [Project license](LICENSE)
 - [Minimum-power Power Demo](docs/Power%20Demo/README.md) · [Device simulation preview](https://wickenzh.github.io/ESP32-S3-RLCD-4.2/#screens)
 
