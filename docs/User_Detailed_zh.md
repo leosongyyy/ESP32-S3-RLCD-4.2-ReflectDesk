@@ -1,6 +1,6 @@
 # 常亮桌面台 · ReflectDesk 用户详细说明
 
-[简易手册](User_zh.md) · [English](User_Detailed.md) · [繁體中文](User_Detailed_zh_TW.md) · [日本語](User_Detailed_ja.md)
+[简易手册](User_zh.md) · [English](User_Detailed.md)
 
 适用于 v1.8 及相近版本固件。设备界面主要为简体中文；本手册的多语言版本不代表固件已提供语言切换。升级前请同时阅读对应版本的发行说明。
 

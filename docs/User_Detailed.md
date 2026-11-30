@@ -1,6 +1,6 @@
 # WeatherClock Detailed User Guide
 
-[Quick guide](User.md) · [Simplified Chinese](User_Detailed_zh.md) · [Traditional Chinese](User_Detailed_zh_TW.md) · [Japanese](User_Detailed_ja.md)
+[Quick guide](User.md) · [Simplified Chinese](User_Detailed_zh.md)
 
 This guide covers the current eight-page firmware. The device UI is primarily in Simplified Chinese; translated documentation does not add a firmware language selector. Read the release-specific upgrade notes before updating.
 

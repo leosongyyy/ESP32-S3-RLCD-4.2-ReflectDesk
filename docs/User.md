@@ -1,6 +1,6 @@
 # WeatherClock Quick Guide
 
-[Detailed guide](User_Detailed.md) · [Simplified Chinese](User_zh.md) · [Traditional Chinese](User_zh_TW.md) · [Japanese](User_ja.md)
+[Detailed guide](User_Detailed.md) · [Simplified Chinese](User_zh.md)
 
 ## Set up the device
 

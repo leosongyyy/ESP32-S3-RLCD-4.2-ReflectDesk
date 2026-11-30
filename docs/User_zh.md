@@ -1,6 +1,6 @@
 # 常亮桌面台 · ReflectDesk 简易用户手册
 
-[用户详细说明](User_Detailed_zh.md) · [繁體中文](User_zh_TW.md) · [日本語](User_ja.md) · [English](User.md)
+[用户详细说明](User_Detailed_zh.md) · [English](User.md)
 
 ReflectDesk 跑在 ESP32-S3 与 4.2 英寸反射式液晶屏（RLCD）上，是一台长期摆在桌面的多合一终端。屏幕靠反射环境光显像、无需背光，适合一直显示，画面靠持续的低功耗刷新维持，断电后即消失（不像电子纸那样断电保像）。当前固件版本 **v1.8**，把天气时钟、番茄钟、游戏、阅读、音乐和新闻装进同一块 400×300 单色屏。
 
