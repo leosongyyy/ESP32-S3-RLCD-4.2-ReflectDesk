@@ -1,5 +1,6 @@
 #include <string.h>
 #include <stdint.h>
+#include <stdio.h>
 #include "driver/i2c.h"
 #include "esp_idf_version.h"
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
@@ -52,6 +53,23 @@ static i2c_master_bus_handle_t i2c_bus_handle[MAX_I2C_NUM];
 static i2s_keep_t             *i2s_keep[MAX_I2S_NUM];
 static codec_res_t             codec_res;
 
+// 诊断：记录 init_codec 失败停在哪个环节。init_codec 对多种失败都只返回 -1，
+// 光看返回值分不清是 I2C 抢不到、I2S 通道开不出来还是板型没配到。上层
+// （codec_bsp）把这个字符串带进错误码，屏幕上就能看到 CODEC/I2S_CH 这种。
+static char s_init_stage[40];
+const char *codec_last_init_stage(void) { return s_init_stage; }
+
+// 只留最内层的原因：_i2s_init 已经写了 I2S_TX/I2S_NEW，init_codec 再盖一层
+// OUT_I2S 就把真正的失败点抹掉了。第一次写下的才是有信息量的那条，
+// 顺带把返回码一起记上（NO_MEM=257 / NOT_FOUND=261 / INVALID_STATE=259）。
+static int fail_stage(const char *stage, int ret)
+{
+    if (!s_init_stage[0]) {
+        snprintf(s_init_stage, sizeof(s_init_stage), "%s/%d", stage, ret);
+    }
+    return ret;
+}
+
 static int _i2c_init(uint8_t port)
 {
     if (port >= MAX_I2C_NUM) {
@@ -63,7 +81,7 @@ static int _i2c_init(uint8_t port)
     codec_i2c_pin_t i2c_pin;
     if (get_i2c_pin(port, &i2c_pin)) {
         ESP_LOGE(TAG, "Fail to get i2c pin");
-        return -1;
+        return fail_stage("I2C_PIN", -1);
     }
     // workaround to check i2c initialized already
     int ret = 0;
@@ -78,7 +96,7 @@ static int _i2c_init(uint8_t port)
     ret = i2c_new_master_bus(&i2c_bus_config, &i2c_bus_handle[port]);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "failed to initialize I2C master bus port %d", port);
-        return -1;
+        return fail_stage(ret == ESP_ERR_INVALID_STATE ? "I2C_BUSY" : "I2C_NEW", -1);
     }
     ESP_LOGI(TAG, "Set mater handle %d %p", port, i2c_bus_handle[port]);
 #else
@@ -139,14 +157,14 @@ static int _i2s_init(uint8_t port, esp_codec_dev_type_t dev_type, codec_init_cfg
     codec_i2s_pin_t i2s_cfg;
     if (get_i2s_pin(port, &i2s_cfg)) {
         ESP_LOGE(TAG, "Fail to get i2s pin");
-        return -1;
+        return fail_stage("I2S_PIN", -1);
     }
     ESP_LOGI(TAG, "Init i2s %d type: %d mclk:%d bclk:%d ws:%d din:%d dout:%d",
              port, dev_type, i2s_cfg.mclk,
              i2s_cfg.bclk, i2s_cfg.ws, i2s_cfg.din, i2s_cfg.dout);
     i2s_keep[port] = (i2s_keep_t *)calloc(1, sizeof(i2s_keep_t));
     if (i2s_keep[port] == NULL) {
-        return -1;
+        return fail_stage("I2S_MEM", -1);
     }
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
@@ -225,6 +243,11 @@ static int _i2s_init(uint8_t port, esp_codec_dev_type_t dev_type, codec_init_cfg
              (unsigned)block_before,
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     ESP_LOGI(TAG, "tx:%p rx:%p", i2s_keep[port]->tx_handle, i2s_keep[port]->rx_handle);
+    if (ret != ESP_OK) {
+        // i2s_new_channel 失败（DMA 描述符不够 / I2S 控制器占满）时两个句柄都是空的，
+        // 后面按句柄分支的错误检查全会被跳过，这里必须单独拦。
+        return fail_stage(ret == ESP_ERR_NOT_FOUND ? "I2S_NOCH" : "I2S_NEW", ret);
+    }
     if (i2s_keep[port]->tx_handle) {
         if (init_cfg->out_mode == CODEC_I2S_MODE_STD) {
             ret = i2s_channel_init_std_mode(i2s_keep[port]->tx_handle, &std_cfg);
@@ -254,7 +277,7 @@ static int _i2s_init(uint8_t port, esp_codec_dev_type_t dev_type, codec_init_cfg
         }
 #endif
         if (ret != ESP_OK) {
-            return ret;
+            return fail_stage("I2S_TX", ret);
         }
     }
     if (i2s_keep[port]->rx_handle) {
@@ -286,7 +309,7 @@ static int _i2s_init(uint8_t port, esp_codec_dev_type_t dev_type, codec_init_cfg
         }
 #endif
         if (ret != ESP_OK) {
-            return ret;
+            return fail_stage("I2S_RX", ret);
         }
     }
     // Enable I2S here for maybe some codec need I2S clock to set register correctly
@@ -387,8 +410,9 @@ static int check_i2c_inited(int8_t port)
 
 int init_codec(codec_init_cfg_t *cfg)
 {
+    s_init_stage[0] = 0;
     if (cfg == NULL) {
-        return -1;
+        return fail_stage("ARG", -1);
     }
     if (codec_res.inited) {
         ESP_LOGI(TAG, "Already initialized");
@@ -413,7 +437,7 @@ int init_codec(codec_init_cfg_t *cfg)
     }
     if (has_out == false && has_in == false) {
         ESP_LOGE(TAG, "No codec device found");
-        return -1;
+        return fail_stage("NO_DEV", -1);
     }
     // Try to get I2C handle
     check_i2c_inited(0);
@@ -423,24 +447,24 @@ int init_codec(codec_init_cfg_t *cfg)
     if (has_out) {
         if (check_i2c_inited(out_cfg.i2c_port) < 0) {
             ESP_LOGE(TAG, "Fail to int i2c: %d", out_cfg.i2c_port);
-            return -1;
+            return fail_stage("OUT_I2C", -1);
         }
         ESP_LOGI(TAG, "Success to int i2c: %d", in_cfg.i2c_port);
         if (_i2s_init(out_cfg.i2s_port, same_i2s ? ESP_CODEC_DEV_TYPE_IN_OUT : ESP_CODEC_DEV_TYPE_OUT, cfg)) {
             ESP_LOGE(TAG, "Fail to init i2s: %d", out_cfg.i2s_port);
-            return -1;
+            return fail_stage("OUT_I2S", -1);
         }
         ESP_LOGI(TAG, "Success to init i2s: %d", in_cfg.i2s_port);
     }
     if (has_in) {
         if (check_i2c_inited(in_cfg.i2c_port) < 0) {
             ESP_LOGE(TAG, "Fail to int i2c: %d", in_cfg.i2c_port);
-            return -1;
+            return fail_stage("IN_I2C", -1);
         }
         ESP_LOGI(TAG, "Success to int i2c: %d", in_cfg.i2c_port);
         if (_i2s_init(in_cfg.i2s_port, same_i2s ? ESP_CODEC_DEV_TYPE_IN_OUT : ESP_CODEC_DEV_TYPE_IN, cfg)) {
             ESP_LOGE(TAG, "Fail to init i2s: %d", in_cfg.i2s_port);
-            return -1;
+            return fail_stage("IN_I2S", -1);
         }
         ESP_LOGI(TAG, "Success to init i2s: %d", in_cfg.i2s_port);
     }
@@ -598,7 +622,7 @@ int init_codec(codec_init_cfg_t *cfg)
         codec_res.inited = true;
         return 0;
     }
-    return -1;
+    return fail_stage("NO_HANDLE", -1);
 }
 
 esp_codec_dev_handle_t get_playback_handle(void)

@@ -10,6 +10,9 @@ void audio_clear_playing();
 CodecPort *audio_prepare_codec_for_playback();
 void audio_finish_playback();
 void park_unused_audio_peripherals();
+// 上一次 audio_prepare_codec_for_playback() 失败的具体环节：
+// "PM"（电源锁拿不到）/ "INIT"（codec 初始化失败）/ ""（没失败）。
+const char *audio_prepare_failure_reason();
 
 // 长期占用播放门的模块（后台音乐）注册的「让位」回调。
 // 闹钟、整点报时、番茄完成音、游戏音频都是短促且优先级更高的音源，

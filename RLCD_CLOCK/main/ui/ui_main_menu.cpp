@@ -3,6 +3,7 @@
 // 全部写进一张 400x300 的 LVGL canvas（等价 1bit，只有黑白）。
 #include "ui_main_menu.h"
 
+#include "ai/ai_status_store.h"
 #include "app_display_config.h"
 #include "book/book_font.h"
 #include "book/book_store.h"     // 卡上全量中文字库，音乐卡歌名兜底
@@ -347,7 +348,7 @@ constexpr Card kCards[8] = {
     {"READING",      "阅读",     "reading_book_34",      MainMenuAction::kBookshelf},
     {"MUSIC",        "音乐",     "music_note_34",        MainMenuAction::kMusic},
     {"NEWS",         "新闻",     "news_file_34",         MainMenuAction::kNews},
-    {"AI ASSISTANT", "AI助手",   "ai_robot_34",          MainMenuAction::kNone},
+    {"AI ASSISTANT", "AI助手",   "ai_robot_34",          MainMenuAction::kAiAssistant},
     {"SETTINGS",     "设置",     "settings_gear_34",     MainMenuAction::kSettings},
 };
 
@@ -357,7 +358,7 @@ void draw_title_bar()
     text12(6, TITLE_Y + 5, "MAIN MENU", 2);
     int x = 6 + text_width12("MAIN MENU", 2) + 8;
     text12(x, TITLE_Y + 5, "主菜单", 2);
-    const char *ver = "YUAN'S SYS V1.7";
+    const char *ver = "YUAN'S SYS V1.8";
     text12(W - 6 - text_width12(ver), TITLE_Y + 8, ver);
 }
 
@@ -462,6 +463,21 @@ void news_status_text(char *out, size_t cap)
     }
 }
 
+// AI 卡状态行：同步中显示「同步中」，成功后显示百分比，未连上显示「未连接」。
+// 只读数据层状态，不在这里拉 WiFi。draw_card 与 update_main_menu 共用，
+// 保证判脏文案和实际上屏文案完全一致。
+void ai_status_text(char *out, size_t cap)
+{
+    if (ai_status_sync_in_progress()) {
+        std::snprintf(out, cap, "同步中");
+    } else if (ai_status_connected()) {
+        std::snprintf(out, cap, "%d%% 已同步",
+                      ai_status_snapshot().pct);
+    } else {
+        std::snprintf(out, cap, "未连接");
+    }
+}
+
 // 今日阅读秒数：NVS 读一次缓存 5 秒，避免每秒一次 NVS 访问。
 uint32_t reading_today_seconds()
 {
@@ -546,8 +562,10 @@ void draw_card(int i, const struct tm *local, bool selected)
         char line[24];
         news_status_text(line, sizeof(line));
         text12_center(cx, y + 83, line);
-    } else if (i == 6) {  // ai
-        text12_center(cx, y + 83, "READY");
+    } else if (i == 6) {  // ai：PC 连接 / 同步状态
+        char line[24];
+        ai_status_text(line, sizeof(line));
+        text12_center(cx, y + 83, line);
     } else {  // settings
         text12(x + 8, y + 83, "EN");
         text12(x + 26, y + 82, "/中");
@@ -751,6 +769,7 @@ bool update_main_menu(const struct tm *local, int battery_percent)
     static char last_read_key[32] = "";
     static char last_game_key[32] = "";
     static char last_news_status[24] = "";
+    static char last_ai_status[24] = "";
 
     char time_key[64];
     snprintf(time_key, sizeof(time_key), "%04d%02d%02d%02d%02d",
@@ -810,6 +829,11 @@ bool update_main_menu(const struct tm *local, int battery_percent)
     news_status_text(news_status, sizeof(news_status));
     const bool news_changed = std::strcmp(news_status, last_news_status) != 0;
 
+    // AI 卡：只比实际显示的连接/同步文案，同步完成后回主页自动局刷。
+    char ai_status[24];
+    ai_status_text(ai_status, sizeof(ai_status));
+    const bool ai_changed = std::strcmp(ai_status, last_ai_status) != 0;
+
     // 天气卡片状态行（星期几 / 节气）按天变化，跨天重画卡片 0。
     // 这里直接比「实际要显示的文本」，而不是比日期数字：绘制函数在拿不到
     // 本地时间时画的是占位「周三」，只有比文本才能保证判定与画面一致。
@@ -825,7 +849,7 @@ bool update_main_menu(const struct tm *local, int battery_percent)
 
     if (!time_changed && !pct_changed && !env_changed && !bt_changed &&
         !wifi_changed && !pomo_changed && !date_changed && !music_changed &&
-        !read_changed && !game_changed && !news_changed)
+        !read_changed && !game_changed && !news_changed && !ai_changed)
         return false;
 
     if (time_changed) {
@@ -869,6 +893,10 @@ bool update_main_menu(const struct tm *local, int battery_percent)
         std::strncpy(last_news_status, news_status,
                      sizeof(last_news_status) - 1);
         redraw_card(5, s_selection == 5);
+    }
+    if (ai_changed) {
+        std::strncpy(last_ai_status, ai_status, sizeof(last_ai_status) - 1);
+        redraw_card(6, s_selection == 6);
     }
     if (date_changed) {
         std::strncpy(last_weather_status, weather_status,

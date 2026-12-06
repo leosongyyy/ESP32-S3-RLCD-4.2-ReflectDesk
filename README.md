@@ -24,7 +24,7 @@ ReflectDesk 源自 [`wickenzh/ESP32-S3-RLCD-4.2`](https://github.com/wickenzh/ES
 - **新增浏览器文件服务**，可以直接在局域网里管理 TF 卡。
 - **砍掉用不上的模块**（小智 AI 运行时、`weather_city_mcp`、发布工作流和网页构建脚本），给 app 分区腾地方。
 
-当前版本 **v1.8**。支持的功能见下表，变更记录见 [Releases](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-ReflectDesk/releases)。
+当前版本 **v1.9**。支持的功能见下表，变更记录见 [Releases](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-ReflectDesk/releases)。
 
 ## 功能一览
 
@@ -38,7 +38,9 @@ ReflectDesk 源自 [`wickenzh/ESP32-S3-RLCD-4.2`](https://github.com/wickenzh/ES
 | 新闻 | 今日热榜四分类，走马灯标题 + 简介弹窗 | 可用 |
 | 文件服务 | 浏览器管理 TF 卡，上传 / 下载 / 改名 / 删除 | 可用 |
 | 设置 | 页面开关、排序、配网、声音、系统 | 可用 |
-| AI 助手 | — | 占位，未接入 |
+| AI 助手 | Agent 状态与上下文占比，局域网会话详情，语音片段回话 | 可用 |
+
+AI 助手页读取 PC 上的 Agent 状态服务（默认 `http://<PC-IP>:8791/status`），显示上下文占比、会话标题与同步耗时；PC 地址保存在设备 NVS 中，DHCP 变化后可从局域网侧更新。页面同时提供 HachimoDock 兼容的局域网服务，可接收会话快照，并在 Agent 回答结束时按标签随机播放 TF 卡 `/sdcard/voice/<tag>/` 下的语音片段。语音片段为 16 kHz 单声道 S16LE 裸流，固件不负责合成。
 
 界面主要基于 **LVGL** 构建；大号时钟、图片、曲线用 LVGL Canvas 自定义绘制；底层 RLCD 驱动负责单色输出，优先局部刷新。
 
@@ -299,7 +301,7 @@ esptool.py --chip esp32s3 -p /dev/cu.usbmodem21101 -b 460800 \
   0x20000 weather_clock.bin
 ```
 
-已有设备升级只需烧 `0x20000` 的 app。本分支不提供 OTA。app 分区 12MiB，v1.8 固件约 6.13MiB，剩余约 5.87MiB（49%）。
+已有设备升级只需烧 `0x20000` 的 app。本分支不提供 OTA。app 分区 12MiB，v1.9 固件约 6.20MiB，剩余约 5.80MiB（48%）。
 
 ## 已知问题
 
@@ -307,7 +309,7 @@ esptool.py --chip esp32s3 -p /dev/cu.usbmodem21101 -b 460800 \
 - 游戏存档只在暂停和退出时落盘，不暂停直接断电会丢进度。
 - ROM 上传单次上限 1300 KiB，更大的 ROM 请直接拷到 TF 卡。
 - EPUB 解包纯文字上限 4MB，超限截断；大书打开有 3 到 4 秒无响应。
-- 主菜单 AI 助手卡片为占位，选中后留在主页。
+- AI 助手页只在页面停留期间启用局域网服务，离开页面后语音触发与快照推送会断开。
 
 ## 开源来源与许可
 

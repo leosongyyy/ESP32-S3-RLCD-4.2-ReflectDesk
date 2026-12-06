@@ -4,7 +4,7 @@ Always-on desk terminal · ReflectDesk
 
 [Quick guide](User.md) · [简体中文](User_Detailed_zh.md)
 
-Applies to firmware v1.8 and nearby versions. The device UI is primarily in Simplified Chinese; translated versions of this manual do not mean that the firmware provides a language selector. Before upgrading, also read the release notes for the corresponding version.
+Applies to firmware v1.9 and nearby versions. The device UI is primarily in Simplified Chinese; translated versions of this manual do not mean that the firmware provides a language selector. Before upgrading, also read the release notes for the corresponding version.
 
 This branch grew out of upstream WeatherClock. The Xiaozhi AI runtime has been removed, and the interface has been changed to a card-style main menu plus multiple work pages. The display is a **reflective LCD (RLCD)**: it uses ambient light to form an image and needs no backlight, and the image is maintained by continuous low-power refresh. It **disappears at power-off** — it is not e-ink/e-paper and has no power-off image retention. This branch provides no OTA online update.
 
@@ -56,7 +56,7 @@ Status bar icons:
 | File Service | Manage the TF card from a browser |
 | Settings | Page toggles, ordering, setup, sound, system |
 
-The AI Assistant card is a placeholder: selecting it leaves you on the home page, as it is not yet implemented. The Game and Settings pages can only be entered from the main menu; when switching pages left/right elsewhere, the Game page is skipped automatically so you cannot enter it by accident.
+The AI Assistant page shows the Agent state, context usage, session title, and sync latency from the PC, refreshing every 5 seconds while open. Gamepad A or a short KEY press switches to the LAN detail view, a BOOT press syncs immediately, and a BOOT double press clears the LAN pairing key. The LAN service is only enabled while this page is open. The Game and Settings pages can only be entered from the main menu; when switching pages left/right elsewhere, the Game page is skipped automatically so you cannot enter it by accident.
 
 ## 4. Bluetooth gamepad (global)
 

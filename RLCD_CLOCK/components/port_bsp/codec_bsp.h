@@ -5,6 +5,10 @@
 #include "codec_init.h"
 #include "i2c_bsp.h"
 
+// 最近一次 init_codec 失败的错误名（esp_err_to_name），成功后清空。
+// 供上层把「codec 初始化失败」细化成具体 esp_err。
+const char *CodecPort_LastInitError(void);
+
 class CodecPort
 {
 private:

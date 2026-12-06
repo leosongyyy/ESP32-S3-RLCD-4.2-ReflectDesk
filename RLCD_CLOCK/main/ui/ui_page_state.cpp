@@ -63,8 +63,8 @@ lv_obj_t *build_work_page_root(int page)
 }
 
 static_assert(kFallbackWorkPage == kWorkPageWeatherClock, "special-mode fallback page must remain weather clock");
-static_assert(kAuxPageRootCount == 8,
-              "auxiliary roots are info, network diagnostics, settings, main menu, pomodoro, reading, music and news");
+static_assert(kAuxPageRootCount == 9,
+              "auxiliary roots are info, network diagnostics, settings, main menu, pomodoro, reading, music, news and ai");
 static_assert(kPageRootW > 0 && kPageRootH > 0, "page root size must be positive");
 static_assert(kLowerPanelObjectCapacity > 0, "lower panel object storage must not be empty");
 } // namespace

@@ -2,6 +2,7 @@
 #include "input_tasks.h"
 
 #include "active_work_page_state_internal.h"
+#include "ai/ai_status_store.h"
 #include "alarm_services.h"
 #include "app_metadata.h"
 #include "app_task_readiness.h"
@@ -9,6 +10,7 @@
 #include "engine_api.h"   // 引擎层唯一 API 面
 #include "input_button_config.h"
 #include "input_button_wait_policy.h"
+#include "lan_board_server.h"
 #include "network_diagnostics_state.h"
 #include "network_sync_requests.h"
 #include "ota_services.h"
@@ -18,6 +20,7 @@
 #include "setup_portal_control.h"
 #include "file_service.h"
 #include "task_notification_target.h"
+#include "ui_ai.h"
 #include "ui_game.h"
 #include "ui_game_bind.h"
 #include "ui_info_page_state.h"
@@ -154,6 +157,10 @@ void return_to_main_menu()
     if (news_shown()) {
         news_hide();
     }
+    if (ai_shown()) {
+        ai_hide();
+        ai_status_request_abort();
+    }
     if (game_bind_page_active()) {
         game_bind_page_close();
     }
@@ -194,6 +201,10 @@ bool activate_main_menu_selection(TickType_t now)
         // 首次进入加载 TF 卡缓存；本机还没同步过且在线时拉起后台同步。
         news_store_prepare();
         news_show();
+    } else if (action == MainMenuAction::kAiAssistant) {
+        // 首次进入自动拉起一次 PC 状态同步，页面先画未连接态再被刷新。
+        ai_status_prepare();
+        ai_show();
     } else {
         return false;  // kNone，空模块
     }
@@ -1583,6 +1594,99 @@ void button_task(void *)
                 return_to_main_menu();
                 acted = true;
             }
+            if (acted) notify_ui_task();
+            vTaskDelay(pdMS_TO_TICKS(kGamepadPollMs));
+            continue;
+        }
+
+        // AI 状态页：独吞这一轮输入。手柄 A / 物理 KEY 单击 = 切换 LAN 详细视图
+        // 与 PC 状态视图，手柄 B（松手）/ 物理 KEY 长按 = 回主页，物理 BOOT 单击
+        // = 同步一次，BOOT 双击 = 解除本机局域网配对密钥（让 HachimoDock 客户端
+        // 可以重新配一次）。手柄 SELECT / START 在本机按不了，这里不读也不绑。
+        if (ai_shown()) {
+            bool acted = false;
+            static bool a_was = false, b_was = false;
+            static bool boot_was = false, key_was = false;
+            static bool key_seen = false, key_hold_fired = false;
+            static TickType_t key_hold_since = 0;
+            static TickType_t boot_pending = 0;
+
+            const bool pad_a = pad_button(GB_BTN_A);
+            const bool pad_b = pad_button(GB_BTN_B);
+            // 手柄 A 单击 = 切视图（A 没有长按语义，边沿触发即可）。
+            if (pad_a && !a_was) {
+                const bool lan_view = ai_toggle_view();
+                ESP_LOGI(TAG, "ai page A click: view=%s",
+                         lan_view ? "lan" : "pc");
+                acted = true;
+            }
+            a_was = pad_a;
+
+            const bool b_release = !pad_b && b_was;
+            b_was = pad_b;
+            if (b_release) {
+                return_to_main_menu();
+                acted = true;
+            }
+
+            // 手柄 SELECT / START 在本机是坏的（没引出），AI 页一律不读、不绑。
+            // 同步只留物理 BOOT 单击一个入口。
+
+            // BOOT 单击要等双击窗口过去才结算；落在窗口内的第二击不结算单击，
+            // 改为解除局域网配对（客户端手里那把密钥随之作废，可以重新配对）。
+            if (boot_pending != 0 &&
+                (TickType_t)(now - boot_pending) > kBootDoubleClickTicks) {
+                const bool fresh = (TickType_t)(now - boot_pending) <=
+                                   kUiPendingMaxAgeTicks;
+                boot_pending = 0;
+                if (fresh) {
+                    ai_status_sync_start();
+                    acted = true;
+                }
+            }
+            if (boot_pressed && !boot_was) {
+                if (boot_pending != 0 &&
+                    (TickType_t)(now - boot_pending) <= kBootDoubleClickTicks) {
+                    boot_pending = 0;   // 双击：吃掉候选单击，不做同步
+                    // 重置前的配对状态由返回值给出；状态行的失效沿用现有
+                    // 判脏机制：AI 页每 kAiStatusPollIntervalMs 自动轮询一次，
+                    // 同步 publish 会 bump 版本号，内容区随即重画，这里不额外
+                    // 触发同步、也不新造脏标志。
+                    if (lan_board_server_reset_pairing()) {
+                        ESP_LOGI(TAG, "lan pairing cleared, status refresh on next poll");
+                    }
+                    acted = true;
+                } else {
+                    boot_pending = now;
+                }
+            }
+            boot_was = boot_pressed;
+
+            // KEY：单击切 LAN 消息视图 / PC 状态视图，长按才回主页。key_seen
+            // 用来避免从别的页面带进来的松手边沿被误判成本页单击。
+            if (key_pressed && !key_was) {
+                key_hold_since = now;
+                key_hold_fired = false;
+                key_seen = true;
+            }
+            const bool key_release = !key_pressed && key_was;
+            key_was = key_pressed;
+            if (key_pressed && !key_hold_fired && key_hold_since != 0 &&
+                (TickType_t)(now - key_hold_since) >= kMusicStopHoldTicks) {
+                key_hold_fired = true;
+                return_to_main_menu();
+                acted = true;
+            }
+            if (key_release && key_seen && !key_hold_fired) {
+                key_seen = false;
+                // 单击：在 LAN 消息视图和 PC 状态视图之间来回切。切换只写
+                // 视图状态 + 代数，由 UI 任务下一拍按判脏重画内容区。
+                const bool lan_view = ai_toggle_view();
+                ESP_LOGI(TAG, "ai page KEY click: view=%s",
+                         lan_view ? "lan" : "pc");
+                acted = true;
+            }
+
             if (acted) notify_ui_task();
             vTaskDelay(pdMS_TO_TICKS(kGamepadPollMs));
             continue;

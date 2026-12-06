@@ -146,6 +146,15 @@ void unmount_sdcard(void);
 void deinit_codec(void);
 
 /**
+ * @brief  init_codec 最近一次失败停在哪个环节（I2C_BUSY / I2S_NOCH / OUT_I2S …）
+ *
+ * init_codec 对多数失败只返回 -1，光看返回值分不清是 I2C 抢不到、I2S 通道
+ * 开不出来还是板型没配到。这个字符串用于把失败原因带上层诊断。
+ * 空串表示没有记录（上一次是成功，或失败点未打点）。
+ */
+const char *codec_last_init_stage(void);
+
+/**
  * @brief  Initialized for LCD
  *
  * @return

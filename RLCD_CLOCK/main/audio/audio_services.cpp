@@ -183,14 +183,27 @@ void audio_finish_playback()
     audio_clear_playing();
 }
 
+// 上一次 prepare 失败的具体环节，供上层（语音会话）诊断用。
+static const char *s_prepare_failure = "";
+
+const char *audio_prepare_failure_reason(void)
+{
+    return s_prepare_failure;
+}
+
 static CodecPort *prepare_audio_codec(bool microphone_enabled)
 {
+    s_prepare_failure = "";
     if (!s_audio_power_lock.acquire()) {
         ESP_LOGW(TAG, "audio PM lock unavailable");
+        s_prepare_failure = "PM";
         return nullptr;
     }
     CodecPort *codec = ensure_audio_codec(microphone_enabled);
     if (!codec) {
+        // 把 codec 初始化真实返回的 esp_err 名字带上去，别再只说一句 INIT。
+        const char *why = CodecPort_LastInitError();
+        s_prepare_failure = (why && why[0]) ? why : "INIT";
         // 不把失败构造后的 GPIO 和三类 PM 锁留给调用方兜底；播放门仍由
         // 发起方通过统一 audio_finish_playback() 按原所有权顺序归还。
         park_unused_audio_peripherals();

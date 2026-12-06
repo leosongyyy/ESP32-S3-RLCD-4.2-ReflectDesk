@@ -2,6 +2,7 @@
 #include "ui_views.h"
 
 #include "active_work_page_state_internal.h"
+#include "ai/ai_status_store.h"
 #include "app_constexpr.h"
 #include "app_metadata.h"
 #include "app_runtime_timing.h"
@@ -27,6 +28,7 @@
 #include "sensor_time.h"
 #include "ui_battery.h"
 #include "ui_battery_blink.h"
+#include "ui_ai.h"
 #include "ui_aux_pages.h"
 #include "ui_settings_page.h"
 #include "ui_draw_cache.h"
@@ -82,6 +84,7 @@ enum class VisibleAuxiliaryPage {
     kReading,
     kMusic,
     kNews,
+    kAi,
 };
 
 static_assert(kUiInfoPageOtaFallbackPollMs > 0,
@@ -173,6 +176,13 @@ void ui_task(void *)
     uint32_t news_last_version = 0;
     int news_last_min = -1;
     int news_last_batt = -999;
+    // AI 状态页：数据版本 + 首帧/状态栏标记，与新闻页同构。
+    uint32_t ai_last_version = 0;
+    int ai_last_min = -1;
+    int ai_last_batt = -999;
+    // AI 页定时轮询：距下一次自动同步的截止时刻（单调微秒）。
+    // 0 表示尚未安排；进入页面时重置为 now + kAiStatusPollIntervalMs。
+    int64_t ai_next_poll_us = 0;
     regular_app_task_mark_ready(RegularAppTaskId::kUi);
 
     for (;;) {
@@ -421,6 +431,66 @@ void ui_task(void *)
                 continue;
             }
 
+            // AI 状态页：独占这一帧，与新闻页同构。首帧全量绘制；
+            // 后台同步完成（数据版本变化）时局刷内容区，状态栏分钟/电量
+            // 变化只擦状态栏那一条。输入任务通过 ai_hide() 退出。
+            if (ai_shown() && !battery.low_battery_mode) {
+                pad_service_ensure();
+                pad_service_notify_visible();
+                build_ai_ui();
+                if (ai_root() &&
+                    visible_auxiliary_page != VisibleAuxiliaryPage::kAi) {
+                    show_page(ai_root());
+                    visible_auxiliary_page = VisibleAuxiliaryPage::kAi;
+                    ai_last_version = 0;
+                    ai_last_min = -1;
+                    ai_last_batt = -999;
+                    ai_next_poll_us = 0;   // 重新进入时由首帧重新安排轮询
+                }
+                const int ai_battery =
+                    battery_snapshot_valid ? battery.percent : -1;
+                if (ai_last_min == -1) {
+                    ai_redraw_all(cached_local_valid ? &local : nullptr,
+                                  ai_battery);
+                    if (cached_local_valid) ai_last_min = local.tm_min;
+                    ai_last_batt = ai_battery;
+                    ai_refresh_content(&ai_last_version);  // 同步内容基线
+                    // 进入页面即安排第一次定时轮询（首次数据由
+                    // ai_status_prepare 已经拉过，这里只排后续的）。
+                    ai_next_poll_us = esp_timer_get_time() +
+                                      (int64_t)kAiStatusPollIntervalMs * 1000;
+                    refresh_now = true;
+                } else {
+                    // 定时轮询：停留在 AI 页时每 kAiStatusPollIntervalMs
+                    // 自动同步一次，让画面跟着 PC 端状态走。
+                    // 已有同步在跑就跳过这一拍，避免任务堆积。
+                    const int64_t poll_now_us = esp_timer_get_time();
+                    if (ai_next_poll_us != 0 && poll_now_us >= ai_next_poll_us) {
+                        if (!ai_status_sync_in_progress()) {
+                            ai_status_sync_start();
+                        }
+                        ai_next_poll_us = poll_now_us +
+                                          (int64_t)kAiStatusPollIntervalMs * 1000;
+                    }
+                    if (ai_refresh_content(&ai_last_version)) {
+                        refresh_now = true;
+                    }
+                    if ((cached_local_valid && local.tm_min != ai_last_min) ||
+                        (ai_battery >= 0 && ai_battery != ai_last_batt)) {
+                        ai_refresh_status_bar(cached_local_valid ? &local
+                                                                 : nullptr,
+                                              ai_battery);
+                        if (cached_local_valid) ai_last_min = local.tm_min;
+                        ai_last_batt = ai_battery;
+                        refresh_now = true;
+                    }
+                }
+                if (refresh_now) lv_refr_now(nullptr);
+                Lvgl_unlock();
+                (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+                continue;
+            }
+
             // 番茄钟页：与主菜单一样独占这一帧。每秒推进计时并按事件局刷，
             // 手柄 A/上下键通过 notify_ui_task() 立即唤醒，B/LB+RB 由输入任务
             // 调 pomodoro_hide() 退出。计时基准是单调时钟，B 返回后数据继续走。
@@ -619,6 +689,12 @@ void ui_task(void *)
             // 从新闻页退出后恢复工作页。
             if (visible_auxiliary_page == VisibleAuxiliaryPage::kNews &&
                 !news_shown()) {
+                visible_auxiliary_page = VisibleAuxiliaryPage::kNone;
+                restore_active_work_page_after_aux(false);
+            }
+            // 从 AI 状态页退出后恢复工作页。
+            if (visible_auxiliary_page == VisibleAuxiliaryPage::kAi &&
+                !ai_shown()) {
                 visible_auxiliary_page = VisibleAuxiliaryPage::kNone;
                 restore_active_work_page_after_aux(false);
             }

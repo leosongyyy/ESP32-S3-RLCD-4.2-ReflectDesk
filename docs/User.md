@@ -2,7 +2,7 @@
 
 [Detailed guide](User_Detailed.md) · [简体中文](User_zh.md)
 
-ReflectDesk runs on an ESP32-S3 with a 4.2-inch reflective LCD (RLCD): an always-on, all-in-one desk terminal built to stay on your desk. The screen forms images by reflecting ambient light and needs no backlight, so it is suited to continuous display; the image is maintained by low-power refresh and disappears at power-off (unlike e-paper, it does not retain an image without power). The current firmware is **v1.8**, fitting a weather clock, Pomodoro timer, games, reading, music, and news onto a single 400×300 monochrome display.
+ReflectDesk runs on an ESP32-S3 with a 4.2-inch reflective LCD (RLCD): an always-on, all-in-one desk terminal built to stay on your desk. The screen forms images by reflecting ambient light and needs no backlight, so it is suited to continuous display; the image is maintained by low-power refresh and disappears at power-off (unlike e-paper, it does not retain an image without power). The current firmware is **v1.9**, fitting a weather clock, Pomodoro timer, games, reading, music, news, and an AI assistant onto a single 400×300 monochrome display.
 
 This branch has no OTA online update. For a version update, flash the firmware from the [Release](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-ReflectDesk/releases) page.
 
@@ -43,7 +43,7 @@ The Bluetooth gamepad works on every page except the running-game page. Press LB
 | File Service | Manage the TF card from a browser |
 | Settings | Page toggles, ordering, Wi-Fi setup, sound, system |
 
-The AI Assistant card is a placeholder; selecting it leaves you on the home page.
+The AI Assistant page shows the current Agent state, context usage, and session title from the PC. It syncs every 5 seconds while open. Gamepad A or a short KEY press switches between the PC status view and the LAN detail view; a BOOT press syncs immediately, and a BOOT double press clears the LAN pairing key. The LAN service is only enabled while this page is open.
 
 ## Weather Clock
 

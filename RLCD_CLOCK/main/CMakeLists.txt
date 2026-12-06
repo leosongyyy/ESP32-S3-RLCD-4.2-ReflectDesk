@@ -1,6 +1,7 @@
 # 固件主组件的源码清单和构建依赖配置。
 idf_component_register(
     SRCS
+        "ai/ai_status_store.cpp"
         "network/open_meteo_client.cpp"
         "network/open_meteo_parser.cpp"
         "core/main.cpp"
@@ -48,6 +49,7 @@ idf_component_register(
         "ui/ui_main_menu.cpp"
         "ui/ui_music.cpp"
         "ui/ui_news.cpp"
+        "ui/ui_ai.cpp"
         "ui/ui_pomodoro.cpp"
         "ui/ui_reading.cpp"
         "book/book_store.cpp"
@@ -94,6 +96,9 @@ idf_component_register(
         "network/manual_time_parser.cpp"
         "network/captive_dns_packet.cpp"
         "network/wifi_radio_state.cpp"
+        "net/lan_board_server.cpp"
+        "net/lan_board_message.cpp"
+        "net/lan_rtc.cpp"
         "network/wifi_portal_state.cpp"
         "network/setup_portal_control.cpp"
         "network/file_service.cpp"
@@ -161,6 +166,7 @@ idf_component_register(
         "sensors/sensor_services.cpp"
         "audio/audio_services.cpp"
         "audio/audio_chime.cpp"
+        "audio/voice_clip.cpp"
         "music/music_store.cpp"
         "music/music_meta.cpp"
         "music/music_player.cpp"
@@ -194,8 +200,10 @@ idf_component_register(
         "assets/zh_pomodoro_title_24.c"
     INCLUDE_DIRS
         "."
+        "ai"
         "core"
         "ui"
+        "net"
         "network"
         "ota"
         "sensors"
@@ -235,7 +243,8 @@ idf_component_register(
         esp_driver_sdmmc
         sdmmc
         bt
-        tcp_transport)
+        tcp_transport
+        protocomm)
 
 string(TIMESTAMP WEATHER_CLOCK_BUILD_DATE "%Y-%m-%d")
 target_compile_definitions(${COMPONENT_LIB} PRIVATE WEATHER_CLOCK_BUILD_DATE="${WEATHER_CLOCK_BUILD_DATE}")

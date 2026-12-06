@@ -13,3 +13,7 @@ build/
 .vscode/
 .idea/
 *.swp
+
+# Python 缓存（状态服务、预览脚本运行时生成）
+__pycache__/
+*.py[cod]

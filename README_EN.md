@@ -24,7 +24,7 @@ On top of that, this branch turns "one screen" into "one desktop terminal":
 - **New browser file service** for managing the TF card over the local network.
 - **Dropped unused modules** (the Xiaozhi AI runtime, `weather_city_mcp`, the publishing workflow, and web build scripts) to free up the app partition.
 
-The current version is **v1.8**. See the table below for supported features and [Releases](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-ReflectDesk/releases) for the changelog.
+The current version is **v1.9**. See the table below for supported features and [Releases](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-ReflectDesk/releases) for the changelog.
 
 ## Feature Overview
 
@@ -38,7 +38,9 @@ The current version is **v1.8**. See the table below for supported features and 
 | News | Four categories of daily hot lists, scrolling titles + intro popups | Available |
 | File service | Manage the TF card in a browser, upload / download / rename / delete | Available |
 | Settings | Page toggles, ordering, provisioning, sound, system | Available |
-| AI assistant | — | Placeholder, not wired up |
+| AI assistant | Agent context usage, LAN session details, spoken reply clips | Available |
+
+The AI assistant page reads the Agent status service on the PC (by default `http://<PC-IP>:8791/status`) and shows context usage, session title, and sync latency. The PC address is stored in device NVS and can be updated over the LAN when DHCP changes. The page also provides a HachimoDock-compatible LAN service: it accepts session snapshots and, when an Agent reply finishes, randomly plays a voice clip stored under `/sdcard/voice/<tag>/` on the TF card. Clips are raw 16 kHz mono S16LE PCM; synthesis happens on the PC.
 
 The UI is built mainly with **LVGL**; large clock digits, images, and curves use custom LVGL Canvas drawing, and the underlying RLCD driver handles monochrome output with partial refresh prioritized.
 
@@ -299,7 +301,7 @@ esptool.py --chip esp32s3 -p /dev/cu.usbmodem21101 -b 460800 \
   0x20000 weather_clock.bin
 ```
 
-Existing devices only need the app at `0x20000` flashed to upgrade. This branch offers no OTA. The app partition is 12MiB; the v1.8 firmware is about 6.13MiB, leaving about 5.87MiB (49%).
+Existing devices only need the app at `0x20000` flashed to upgrade. This branch offers no OTA. The app partition is 12MiB; the v1.9 firmware is about 6.20MiB, leaving about 5.80MiB (48%).
 
 ## Known Issues
 
@@ -307,7 +309,7 @@ Existing devices only need the app at `0x20000` flashed to upgrade. This branch 
 - Game saves are written only on pause and exit; cutting power without pausing loses progress.
 - ROM uploads are capped at 1300 KiB per file; copy larger ROMs directly to the TF card.
 - EPUB plain text is capped at 4MB and truncated beyond that; opening a large book has 3 to 4 seconds of unresponsiveness.
-- The AI assistant card on the main menu is a placeholder and stays on the home page when selected.
+- The AI assistant page only enables the LAN service while it is open. Voice triggers and snapshot pushes stop after leaving the page.
 
 ## Open-source Origin and Licenses
 

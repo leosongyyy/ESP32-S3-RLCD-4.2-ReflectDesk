@@ -34,6 +34,11 @@ static_assert(kCodecXiaozhiSampleRateHz > 0, "Xiaozhi sample rate must be positi
 static_assert(kCodecXiaozhiSpeakerVolume >= 0 && kCodecXiaozhiSpeakerVolume <= 100,
               "Xiaozhi speaker volume must be in range");
 
+// 上一次 codec 初始化失败的 esp_err 名字，供上层把失败原因写到屏幕上。
+static char s_last_init_error[40] = {};
+
+const char *CodecPort_LastInitError(void) { return s_last_init_error; }
+
 static EXT_RAM_BSS_ATTR int16_t
     s_pcm_playback_mono_buffer[kCodecPcmPlaybackSlotBufferSize / sizeof(int16_t)] = {};
 
@@ -53,7 +58,8 @@ CodecPort::CodecPort(I2cMasterBus& i2cbus,
                      bool microphone_enabled)
 {
     if (!i2cbus.IsReady()) {
-        ESP_LOGW(TAG, "codec init failed: %s", esp_err_to_name(ESP_ERR_INVALID_STATE));
+        snprintf(s_last_init_error, sizeof(s_last_init_error), "%s", "I2C_NOT_READY");
+        ESP_LOGW(TAG, "codec init failed: board i2c bus not ready");
         return;
     }
     set_codec_board_type(strName);
@@ -68,9 +74,24 @@ CodecPort::CodecPort(I2cMasterBus& i2cbus,
     codec_cfg.reuse_dev        = false;
     esp_err_t err = init_codec(&codec_cfg);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "codec init failed: %s", esp_err_to_name(err));
+        // init_codec 对多数失败只回 -1，esp_err_to_name(-1) 是 "UNKNOWN ERROR"，
+        // 没有任何诊断价值。优先用库内记录的失败环节，再退回 esp_err 名字。
+        const char *stage = codec_last_init_stage();
+        if (stage && stage[0]) {
+            snprintf(s_last_init_error, sizeof(s_last_init_error), "%s", stage);
+        } else {
+            snprintf(s_last_init_error, sizeof(s_last_init_error), "%s", esp_err_to_name(err));
+        }
+        ESP_LOGW(TAG, "codec init failed: %s (in=%d out=%d mic=%d)",
+                 s_last_init_error, (int)codec_cfg.in_mode, (int)codec_cfg.out_mode,
+                 (int)microphone_enabled);
+        // 失败时 codec_init 内部已经把 i2s 通道、gpio_if、data_if 建了一半，
+        // 不 deinit 就没人回收；下一次 init 会在更少的内存上重试，于是从
+        // 「偶发失败」变成「一直失败」。这里必须把半成品拆干净。
+        deinit_codec();
         return;
     }
+    s_last_init_error[0] = 0;
     playback = get_playback_handle();
     record   = microphone_enabled ? get_record_handle() : nullptr;
     initialized = playback != NULL;
