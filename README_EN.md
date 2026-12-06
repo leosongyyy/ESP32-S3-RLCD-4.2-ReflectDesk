@@ -220,6 +220,40 @@ On the left is the news list (selected row in reverse video, overly long titles 
 
 The cache is written to `/sdcard/news/` on the TF card, with the sync time on the first line. A manual refresh brings Wi-Fi up, and it shuts down automatically after sync according to the idle policy.
 
+## AI Assistant
+
+Open the AI Assistant card from the main menu. It has two views, switched with a gamepad A or a short KEY press.
+
+**The AI status view** shows the current Agent state, a context usage bar, the session title, sync time, and HTTP round-trip latency. Data comes from the PC status service at `GET /status`. The copy in this repo, `tools/agent-status-server/server.py`, is such a service and only reads `~/.workbuddy/workbuddy.db` in read-only mode, without modifying any session data. The device stores the service address in NVS, defaulting to `http://192.168.31.91:8791/status`; when the PC IP changes it can be updated over the LAN without reflashing. While the page is open it syncs every 5 seconds, and a BOOT press triggers an immediate sync.
+
+![AI status view](RLCD_CLOCK/tests/ai_preview_a.png)
+
+**The AI assistant view** only draws conversation content from LAN snapshots. State, context usage, and project names never appear here, they are confined to the AI status view. A MIC status bar sits at the bottom; voice input is not wired up yet.
+
+![AI assistant view](RLCD_CLOCK/tests/ai_preview_detail.png)
+
+| Context | Action | Effect |
+|---|---|---|
+| AI Assistant | Gamepad A / KEY single click | Switch between the AI status and AI assistant views |
+| AI Assistant | BOOT single click | Sync PC status immediately |
+| AI Assistant | BOOT double click | Clear the local LAN pairing key to allow re-pairing |
+| AI Assistant | Gamepad B / KEY long press | Return to the main menu |
+
+### LAN integration
+
+Entering the AI Assistant page starts a HachimoDock-compatible LAN service. Leaving the page stops it and gives the radio back. It uses TCP port 29461 and supports PROBE, SNAPSHOT, SRP-6a pairing, DEVICE_STATUS, RTC handshake, and the key mailbox. The pairing key is stored locally and can be cleared with a BOOT double click.
+
+- **mode 2** pushes a session snapshot. The device parses `source` / `status` / `speech` and renders conversation bubbles in the AI assistant view. Top-level keys are strictly validated and any extra key is rejected.
+- **mode 30** triggers a voice reply. The body is a tag string and the device randomly picks one clip stored on the TF card for that tag. The reply carries `ok` / `err` / `clips`.
+- **mode 31** sets the PC status service address and persists it in NVS.
+- The mode 6 status reply also carries `rtcErr` / `vclErr` / `vclBusy` / `statusUrl` so failures can be read over the LAN.
+
+### Voice clips
+
+Common replies are synthesized ahead of time and stored under `/sdcard/voice/<tag>/` on the TF card as raw 16 kHz mono S16LE PCM. The firmware never synthesizes speech. There are nine tags, `greet`, `ack`, `wait`, `done`, `fail`, `ask`, `note`, `bye`, and `default`, with random selection within a tag so the same line is not always the same recording. Playback uses the same path as notification chimes, yields background music first, and applies lead silence plus fades. Volume follows the chime setting.
+
+The LAN service is currently only enabled while the AI Assistant page is open. Snapshot pushes and voice triggers stop after leaving the page.
+
 ## File Service
 
 Once the file service is started from the settings page, a browser on the same local network can manage the TF card directly: upload (with progress and speed), download, rename, delete (folders recursively with contents), and create folders. Wi-Fi stays up while the service is active and power saving resumes after exit; a popup shows the connection address on start. The service has a built-in font converter that rasterizes TTF/OTF files uploaded from the browser glyph by glyph into a device FPX1 font and sends it to `/sdcard/font/`, ready to pick in the reading page.
