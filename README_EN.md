@@ -40,7 +40,7 @@ The current version is **v1.9**. See the table below for supported features and 
 | Settings | Page toggles, ordering, provisioning, sound, system | Available |
 | AI assistant | Agent context usage, LAN session details, spoken reply clips | Available |
 
-The AI assistant page reads the Agent status service on the PC (by default `http://<PC-IP>:8791/status`) and shows context usage, session title, and sync latency. The PC address is stored in device NVS and can be updated over the LAN when DHCP changes. The page also provides a HachimoDock-compatible LAN service: it accepts session snapshots and, when an Agent reply finishes, randomly plays a voice clip stored under `/sdcard/voice/<tag>/` on the TF card. Clips are raw 16 kHz mono S16LE PCM; synthesis happens on the PC.
+The AI assistant page reads the Agent status service on the PC (by default `http://<PC-IP>:8791/status`). Its AI status view shows context usage, session title, and sync latency, while the AI assistant view shows conversation content only. The PC address is stored in device NVS and can be updated over the LAN when DHCP changes. The page also provides a HachimoDock-compatible LAN service: it accepts session snapshots and, when an Agent reply finishes, randomly plays a voice clip stored under `/sdcard/voice/<tag>/` on the TF card. Clips are raw 16 kHz mono S16LE PCM; synthesis happens on the PC.
 
 The UI is built mainly with **LVGL**; large clock digits, images, and curves use custom LVGL Canvas drawing, and the underlying RLCD driver handles monochrome output with partial refresh prioritized.
 

@@ -554,19 +554,6 @@ bool ascii_only(const char *s)
     return true;
 }
 
-// active 状态的 THINKING 第二行文案；非 active 返回 nullptr（不画该气泡）。
-const char *thinking_hint_for(const char *state)
-{
-    char lower[32];
-    lower_copy(lower, sizeof(lower), state);
-    if (std::strcmp(lower, "working") == 0) return "已收到 · 正在处理，请稍候";
-    if (std::strcmp(lower, "thinking") == 0) return "思考中 · 正在整理答案";
-    if (std::strcmp(lower, "tool_running") == 0) return "调用工具中 · 请稍候";
-    if (std::strcmp(lower, "speaking") == 0) return "正在朗读 · 可说停止";
-    if (std::strcmp(lower, "waiting_user") == 0) return "等待你确认";
-    return nullptr;
-}
-
 // '\n' 分隔多行文本里最宽一行的像素宽度（气泡按它定宽）。
 int wrapped_max_width(const char *wrapped)
 {
@@ -621,36 +608,6 @@ void draw_detail_title(const LanBoardMessage &msg)
     hline(0, W - 1, 56);
 }
 
-// 状态行：左 = 项目标题原文（无前缀，空则退回 STATE 大写做兜底），
-// 右 = <STATE 大写> · 响应 x.xs（rtt 为 0 时只留 state）。分隔线仍在 74。
-void draw_detail_status(const LanBoardMessage &msg)
-{
-    char state[32];
-    uppercase_copy(state, sizeof(state), msg.state[0] ? msg.state : "IDLE");
-
-    char left[sizeof(msg.session_title) + 4];
-    std::snprintf(left, sizeof(left), "%s",
-                  msg.session_title[0] ? msg.session_title : state);
-
-    char right[64];
-    const uint32_t rtt = ai_status_rtt_ms();
-    if (rtt > 0) {
-        std::snprintf(right, sizeof(right), "%s · 响应 %u.%us", state,
-                      static_cast<unsigned>(rtt / 1000),
-                      static_cast<unsigned>((rtt % 1000) / 100));
-    } else {
-        std::snprintf(right, sizeof(right), "%s", state);
-    }
-    const int right_w = text_width12(right);
-    int max_w = kDetailRight - kDetailLeft - right_w - 10;
-    if (max_w < 40) max_w = 40;
-    char fitted[sizeof(msg.session_title) + 4];
-    fit_text12(fitted, sizeof(fitted), left, max_w);
-    text12(kDetailLeft, 60, fitted);
-    text12(kDetailRight - right_w, 60, right);
-    hline(0, W - 1, 74);
-}
-
 // MIC 条：语音通道还没做，文字只能是「待启用」，电平柱是静态的 6 根。
 void draw_detail_mic()
 {
@@ -700,12 +657,12 @@ int draw_user_bubble(const LanBoardMessage &msg, int y)
 // 气泡流：用户气泡（右对齐，有字幕才画）→ AI 回复气泡 → THINKING 气泡。
 void draw_detail_view(const LanBoardMessage &msg)
 {
+    // AI 助手视图只画会话内容。「执行中 / 上下文占比 / 项目名」属于 AI 状态
+    // 视图，不能出现在这里 —— 这个是跟状态页对照着看的对话页。
     draw_detail_title(msg);
-    draw_detail_status(msg);
 
-    const int ai_top = draw_user_bubble(msg, 80);
+    const int ai_top = draw_user_bubble(msg, 64);
     const int avail = kDetailBottom - ai_top;
-    const char *hint = thinking_hint_for(msg.state);
 
     char body_wrap[sizeof(msg.body) + 24];
     int body_lines = 0;
@@ -715,22 +672,9 @@ void draw_detail_view(const LanBoardMessage &msg)
         body_wrap[0] = '\0';
     }
 
-    int think_h = hint ? 32 : 0;
-    int think_lines = hint ? 2 : 0;
     int ai_h = 16 + body_lines * kBodyStep + 6;
-    // 空间不够时的牺牲顺序（用户气泡已先摆好，不参与）：
-    // ① THINKING 只留一行 → ② 整个 THINKING 不画 → ③ 才截断 AI 正文。
-    if (hint && think_lines == 2 && ai_h + 8 + think_h > avail) {
-        think_h = 18;
-        think_lines = 1;
-    }
-    if (hint && think_h > 0 && ai_h + 8 + think_h > avail) {
-        think_h = 0;
-        think_lines = 0;
-    }
-    const int room = avail - (think_h ? 8 + think_h : 0);
-    if (ai_h > room) {
-        ai_h = room;
+    if (ai_h > avail) {
+        ai_h = avail;
         const int fit = (ai_h - 22) / kBodyStep;
         if (body_lines > 0) {
             body_lines = fit > 0
@@ -752,41 +696,24 @@ void draw_detail_view(const LanBoardMessage &msg)
     if (body_lines > 0) draw_wrapped(body_wrap, 20, ai_top + 16, kBodyStep);
     bubble_tail_left(kBubbleLeft, ai_top + 14);
 
-    if (think_h > 0) {
-        const int ty = ai_top + ai_h + 8;
-        rect_frame(kBubbleLeft, ty, kBubbleRight, ty + think_h);
-        fill_rect(20, ty + 5, 22, ty + 16);
-        const int tx = text8(28, ty + 4, "THINKING", 1, 0, true, true);
-        char state[32];
-        uppercase_copy(state, sizeof(state), msg.state);
-        text12(tx + 6, ty + 5, state);
-        if (think_lines == 2 && hint) {
-            char line[96];
-            fit_text12(line, sizeof(line), hint, 348);
-            text12(28, ty + 18, line);
-        }
-        bubble_tail_left(kBubbleLeft, ty + 12);
-    }
-
     draw_detail_mic();
 }
 
-// 手动选了 LAN 视图但还没收到快照：同一套标题条/状态行/MIC 条，中间写占位。
+// 手动选了 LAN 视图但还没收到快照：同一套标题条/MIC 条，中间写占位。
 void draw_lan_placeholder()
 {
     LanBoardMessage empty = {};
     draw_detail_title(empty);
-    draw_detail_status(empty);
 
     const char *msg = "等待 LAN 快照";
     int x = (W - text_width12(msg, 2)) / 2;
     if (x < kDetailLeft) x = kDetailLeft;
-    text12(x, 140, msg, 2, 0, true, true);
+    text12(x, 128, msg, 2, 0, true, true);
 
     const char *hint = "HachimoDock 客户端推送后显示";
     x = (W - text_width12(hint)) / 2;
     if (x < kDetailLeft) x = kDetailLeft;
-    text12(x, 170, hint);
+    text12(x, 158, hint);
 
     text12(kDetailLeft, 192, "A / KEY 单击切换视图 · BOOT 同步");
     draw_detail_mic();

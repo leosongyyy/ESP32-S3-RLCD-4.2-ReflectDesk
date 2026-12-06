@@ -40,7 +40,7 @@ ReflectDesk 源自 [`wickenzh/ESP32-S3-RLCD-4.2`](https://github.com/wickenzh/ES
 | 设置 | 页面开关、排序、配网、声音、系统 | 可用 |
 | AI 助手 | Agent 状态与上下文占比，局域网会话详情，语音片段回话 | 可用 |
 
-AI 助手页读取 PC 上的 Agent 状态服务（默认 `http://<PC-IP>:8791/status`），显示上下文占比、会话标题与同步耗时；PC 地址保存在设备 NVS 中，DHCP 变化后可从局域网侧更新。页面同时提供 HachimoDock 兼容的局域网服务，可接收会话快照，并在 Agent 回答结束时按标签随机播放 TF 卡 `/sdcard/voice/<tag>/` 下的语音片段。语音片段为 16 kHz 单声道 S16LE 裸流，固件不负责合成。
+AI 助手页读取 PC 上的 Agent 状态服务（默认 `http://<PC-IP>:8791/status`）。其中 AI 状态视图显示上下文占比、会话标题与同步耗时，AI 助手视图只显示会话内容；PC 地址保存在设备 NVS 中，DHCP 变化后可从局域网侧更新。页面同时提供 HachimoDock 兼容的局域网服务，可接收会话快照，并在 Agent 回答结束时按标签随机播放 TF 卡 `/sdcard/voice/<tag>/` 下的语音片段。语音片段为 16 kHz 单声道 S16LE 裸流，固件不负责合成。
 
 界面主要基于 **LVGL** 构建；大号时钟、图片、曲线用 LVGL Canvas 自定义绘制；底层 RLCD 驱动负责单色输出，优先局部刷新。
 
