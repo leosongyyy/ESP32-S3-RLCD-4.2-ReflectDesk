@@ -3,16 +3,16 @@
 这组脚本跑在 PC 上，配合固件的 AI 助手页工作。它们只做三件事，不依赖本地大模型：
 
 1. 在本机提供 Agent 状态服务 `GET /status`，供设备的 AI 状态视图读取上下文占比、会话标题和同步耗时；
-2. 通过局域网把会话快照推给设备，让 AI 助手视图出现对话气泡；
+2. 用 mode 31 把本机当前 IP 写进设备 NVS，DHCP 变化后不必重烧固件；
 3. 在 Agent 回答结束时，按标签触发设备播放 TF 卡上预生成的语音片段。
 
-对话本身仍然发生在 ChatGPT、Claude 等 Agent 里，这里只负责把结果送到板子上显示和念出来。
+对话本身仍然发生在 ChatGPT、Claude 等 Agent 里，这里只负责把状态和语音送到板子上。会话气泡由 HachimoDock 客户端通过 mode 2 推，桥服务不推快照，否则会和客户端打架、覆盖真实会话内容。
 
 ## 文件
 
 | 脚本 | 作用 |
 |---|---|
-| `bridge_service.py` | 常驻桥服务。拉起 `/status` 服务、写入设备 PC 地址、定时推 mode 2 快照、检测会话结束时触发 mode 30 语音 |
+| `bridge_service.py` | 常驻桥服务。拉起 `/status` 服务、写入设备 PC 地址、检测会话结束时触发 mode 30 语音。不推 mode 2 快照 |
 | `lan_bridge.py` | HachimoDock 兼容 LAN 协议客户端，其他脚本都基于它。也可单独跑 `--status` / `--probe` / `--tone` / `--text` |
 | `agent-status-server`（在 `RLCD_CLOCK/tools/` 下） | 只读 `~/.workbuddy/workbuddy.db` 的状态服务，桥服务直接加载它，不复制一份逻辑 |
 | `set_pc.py` | 单独用 mode 31 把本机 `http://<IP>:8791/status` 写进设备 NVS |
@@ -31,7 +31,7 @@
   ```
 
 - 生成语音片段需要客户端「API 配置」里保存过语音合成 Key。脚本从 `~/Library/Application Support/com.petmanager.desktop/` 读取加密配置，没有 Key 会直接报错，不会联网乱试。
-- 推快照和触发语音前，设备要停留在 AI 助手页，LAN 服务只在进入该页期间开启。
+- 写设备地址和触发语音前，设备要停留在 AI 助手页，LAN 服务只在进入该页期间开启。
 - 配对密钥保存在 `~/.claw-pet/lan-agent/`。第一次先在 AI 助手页用客户端完成配对，或按 BOOT 双击清除旧密钥后重配。
 
 ## 常用命令
@@ -43,10 +43,10 @@ cd tools/bridge
 python3 lan_bridge.py --status
 python3 lan_bridge.py --probe
 
-# 只推一轮快照，验证链路
+# 只读一轮状态，验证链路
 python3 bridge_service.py --once
 
-# 常驻运行（间隔 3 秒推一次快照）
+# 常驻运行（间隔 3 秒轮询一次状态）
 python3 bridge_service.py --interval 3
 
 # 只推状态，不自动播语音
@@ -63,9 +63,10 @@ python3 set_pc.py
 
 - 本机 8791 已被占用时复用现有服务，不抢端口、不打断已有进程；
 - 启动时用 mode 31 把当前局域网 IP 写进设备 NVS，DHCP 变化后不必重烧固件；
-- 每轮读一次状态并推 mode 2 快照；
+- 每轮只读一次状态，用于语音状态机判定，不向设备推任何显示内容；
+- 会话气泡由 HachimoDock 客户端推 mode 2，桥服务不推，避免覆盖客户端内容；
 - 发现状态从 `working` 变成 `completed` 或 `active`，就发 mode 30 触发语音，默认标签 `done`，可用 `--voice-tag` 改；
-- 设备不在 AI 页时，写入和推送会打印错误但不会退出，等 PAGE 打开后下一轮自动恢复。
+- 设备不在 AI 页时，写入和语音触发会打印错误但不会退出，等页面打开后下一轮自动恢复。
 
 ## 生成并上传语音片段
 
@@ -109,7 +110,7 @@ launchctl kickstart -k gui/$(id -u)/com.workbuddy.agent-status-bridge
 | mode | 含义 | body | 回执 |
 |---|---|---|---|
 | 0 | PROBE | 空 | 仅认证 tag |
-| 2 | SNAPSHOT | JSON，顶层只允许 `source` / `status` / `sessions` / `speech` | 仅认证 tag |
+| 2 | SNAPSHOT | JSON，顶层只允许 `source` / `status` / `sessions` / `speech` | 仅认证 tag。由客户端推，桥服务不用 |
 | 5 | SRP-6a 配对 | 配对数据 | 配对结果 |
 | 6 | DEVICE_STATUS | 空 | 带 `rtcErr` / `vclErr` / `vclBusy` / `statusUrl` |
 | 13 | RTC 握手 | 握手数据 | RTC 通道 |
@@ -120,6 +121,6 @@ launchctl kickstart -k gui/$(id -u)/com.workbuddy.agent-status-bridge
 
 ## 已知限制
 
-- LAN 服务只在 AI 助手页停留期间开启，离开页面后快照推送和语音触发会断开；
+- LAN 服务只在 AI 助手页停留期间开启，离开页面后客户端快照推送和桥的语音触发都会断开；
 - `tts.py` 读取的是客户端加密配置，客户端改了配置存储位置就要同步改 `SETTINGS_DIR`；
 - 语音片段要先上传进 TF 卡，桥服务本身不合成、不传音频数据，只发一个标签。
