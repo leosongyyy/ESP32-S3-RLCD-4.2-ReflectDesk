@@ -254,6 +254,10 @@ Common replies are synthesized ahead of time and stored under `/sdcard/voice/<ta
 
 The LAN service is currently only enabled while the AI Assistant page is open. Snapshot pushes and voice triggers stop after leaving the page.
 
+### PC bridge service
+
+`tools/bridge/` contains the PC-side bridge. It combines the local `/status` service, mode 2 snapshot pushes, mode 31 address updates, and mode 30 voice triggers when an Agent reply finishes into one daemon, with a launchd template for auto-start. It only reads the local Agent state and forwards voice tags; there is no local LLM, and audio synthesis happens on the PC via Volcano TTS. See `tools/bridge/README.md` for usage.
+
 ## File Service
 
 Once the file service is started from the settings page, a browser on the same local network can manage the TF card directly: upload (with progress and speed), download, rename, delete (folders recursively with contents), and create folders. Wi-Fi stays up while the service is active and power saving resumes after exit; a popup shows the connection address on start. The service has a built-in font converter that rasterizes TTF/OTF files uploaded from the browser glyph by glyph into a device FPX1 font and sends it to `/sdcard/font/`, ready to pick in the reading page.
