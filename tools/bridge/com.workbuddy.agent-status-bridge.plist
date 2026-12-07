@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- 把 __REPO_ROOT__ 换成实际仓库绝对路径，例如 /Users/you/ESP32-S3-RLCD-4.2-ReflectDesk -->
+    <key>Label</key>
+    <string>com.workbuddy.agent-status-bridge</string>
+
+    <!-- 按本机实际情况改 PYTHON 和 PATH，Python 需要已安装 cryptography -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/env</string>
+        <string>-i</string>
+        <string>HOME=__HOME__</string>
+        <string>PATH=__PYTHON_BIN__:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <string>LANG=en_US.UTF-8</string>
+        <string>__PYTHON__</string>
+        <string>__REPO_ROOT__/tools/bridge/bridge_service.py</string>
+        <string>--interval</string>
+        <string>3</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__REPO_ROOT__</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>Nice</key>
+    <integer>5</integer>
+
+    <key>StandardOutPath</key>
+    <string>__REPO_ROOT__/bridge_service.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>__REPO_ROOT__/bridge_service.err.log</string>
+</dict>
+</plist>
