@@ -24,7 +24,7 @@ ReflectDesk 源自 [`wickenzh/ESP32-S3-RLCD-4.2`](https://github.com/wickenzh/ES
 - **新增浏览器文件服务**，可以直接在局域网里管理 TF 卡。
 - **砍掉用不上的模块**（小智 AI 运行时、`weather_city_mcp`、发布工作流和网页构建脚本），给 app 分区腾地方。
 
-当前版本 **v1.9**。支持的功能见下表，变更记录见 [Releases](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-ReflectDesk/releases)。
+当前版本 **v2.0**。支持的功能见下表，变更记录见 [Releases](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-ReflectDesk/releases)。
 
 ## 功能一览
 
@@ -66,7 +66,7 @@ AI 助手页读取 PC 上的 Agent 状态服务（默认 `http://<PC-IP>:8791/st
 
 | 场景 | 操作 | 效果 |
 |---|---|---|
-| 主菜单 | BOOT 单击 / 双击 | 右移一格 / 进手柄绑定页 |
+| 主菜单 | BOOT 单击 / 双击 | 右移一格 / 重新拉起蓝牙手柄 |
 | 主菜单 | KEY 单击 / 长按 | 左移一格 / 进入当前选中模块 |
 | 任意页 | BOOT + KEY 同按 | 回主菜单 |
 
@@ -127,7 +127,7 @@ Game Boy 模拟器用 Peanut-GB 内核配 minigb_apu 出声，ROM 从 TF 卡读�
 
 ### 放 ROM
 
-ROM 放 TF 卡根目录的 `rom/gb`（设备内为 `/sdcard/rom/gb`，首次进游戏页自动建目录）。卡需 FAT32，最多 64 个 ROM，单个上限 4MB，文件名支持中文（UTF-8）。不想拆卡可以进配网页，在同一局域网用浏览器上传，接口为 `/roms/list`、`/roms/upload?name=xxx.gb`、`/roms/delete?name=xxx.gb`，单次上限 1300 KiB。没插卡会提示"请插入 TF 卡"。
+ROM 放 TF 卡根目录的 `rom/gb`（设备内为 `/sdcard/rom/gb`，首次进游戏页自动建目录）。卡需 FAT32，最多 64 个 ROM，单个上限 4MB，文件名支持中文（UTF-8）。不想拆卡可以从设置页启动文件服务，在同一局域网用浏览器把 ROM 传到 `rom/gb` 目录。配网页只负责联网配置，不再提供 ROM 上传入口。没插卡会提示"请插入 TF 卡"。
 
 ### 操作
 
@@ -139,7 +139,7 @@ ROM 放 TF 卡根目录的 `rom/gb`（设备内为 `/sdcard/rom/gb`，首次进�
 | 游戏中 | 手柄按键 | A/B/十字键/START/SELECT 直接对应 |
 | 游戏中 | 双键同按 600ms / 1.5s | 暂停 / 退出 |
 | 游戏中 | LB + RB | 回主菜单 |
-| 主菜单 | BOOT 双击 | 进手柄绑定页 |
+| 主菜单 | BOOT 双击 | 重新拉起蓝牙手柄 |
 
 画面是 160×144 放大 2 倍到 320×288 居中，左右各留 40px 画成 Game Boy 机身侧栏，显示电量、时间、日期、手柄状态和音量。
 
@@ -266,7 +266,7 @@ BOOT 单击要等双击窗口（300ms）过去才生效，双击第二下按下�
 
 ## 配置与联网
 
-首次使用通过设备配网页完成：支持主 Wi-Fi 和可选备用 Wi-Fi，主网络连续不可用时切备用；联网天气需要和风 Key 与账号专属 API Host（走 Open-Meteo 则不需要）；城市可手动指定，默认成都；不配 Wi-Fi 可填本地时间进入离线模式。配网页同时提供 ROM 上传入口。
+首次使用通过设备配网页完成：打开配网页后先看到「附近的 Wi-Fi」列表，点选填入主 Wi-Fi；支持主 Wi-Fi 和可选备用 Wi-Fi，主网络连续不可用时切备用；联网天气需要和风 Key 与账号专属 API Host，只填 Wi-Fi、天气栏留空会自动切到免密钥的 Open-Meteo；城市可手动指定，默认成都；不配 Wi-Fi 可填本地时间进入离线模式。填完点标题栏右下角的「保存并连接」，成功后配网弹窗会自动关闭。配网页不提供 ROM 上传，ROM 走文件服务页。
 
 设备联网按需执行：天气按整点和缺数据补拉，每日文字单独获取，NTP 在启动和校时点运行，网络检测与手动同步只在主动操作时跑。天气与每日文字用本地缓存，短时失败不清空已有内容，重试受次数和退避限制，避免 Wi-Fi 反复上电。离线、低电量和配网期间会拦截不合适的后台联网任务。提醒方面支持整点提醒、全天提醒和多档音量；闹钟与番茄钟状态独立，并对相同触发时刻做冲突保护。
 
@@ -327,19 +327,22 @@ idf.py -p /dev/cu.usbmodem21101 flash monitor
 
 首次构建由 ESP-IDF 组件管理器按 `dependencies.lock` 拉取依赖（LVGL、esp_audio_codec 等）到 `RLCD_CLOCK/managed_components/`，该目录不入库、需要联网。
 
-固件以 GitHub Release 发布，每个版本四个产物，按各自偏移烧：
+固件以 GitHub Release 发布。**推荐直接烧录合并好的单文件镜像 `ReflectDesk_v2.0.bin` 到 `0x0`**，不用再填四个偏移，避免首次刷机填错进不了配网：
 
 ```bash
 esptool.py --chip esp32s3 -p /dev/cu.usbmodem21101 -b 460800 \
-  --before default_reset --after hard_reset write_flash \
-  --flash_mode dio --flash_size 16MB --flash_freq 80m \
-  0x0 bootloader.bin \
-  0x8000 partition-table.bin \
-  0xf000 ota_data_initial.bin \
-  0x20000 weather_clock.bin
+  --before default_reset --after hard_reset write_flash 0x0 ReflectDesk_v2.0.bin
 ```
 
-已有设备升级只需烧 `0x20000` 的 app。本分支不提供 OTA。app 分区 12MiB，v1.9 固件约 6.20MiB，剩余约 5.80MiB（48%）。
+首次刷机或需要清空配置时，先全擦除再烧录：
+
+```bash
+esptool.py --chip esp32s3 -p /dev/cu.usbmodem21101 erase_flash
+esptool.py --chip esp32s3 -p /dev/cu.usbmodem21101 -b 460800 \
+  --before default_reset --after hard_reset write_flash 0x0 ReflectDesk_v2.0.bin
+```
+
+Release 里另外保留四个分体产物（`bootloader.bin` / `partition-table.bin` / `ota_data_initial.bin` / `weather_clock.bin`），供只需升级 app 的场景按各自偏移烧写。已有设备升级可只烧 `0x20000` 的 `weather_clock.bin`。本分支不提供 OTA。app 分区 12MiB，v2.0 固件约 6.22MiB，剩余约 5.78MiB（48%）。
 
 ## 已知问题
 
