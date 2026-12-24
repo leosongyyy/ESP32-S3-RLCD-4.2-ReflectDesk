@@ -24,7 +24,7 @@ ReflectDesk 源自 [`wickenzh/ESP32-S3-RLCD-4.2`](https://github.com/wickenzh/ES
 - **新增浏览器文件服务**，可以直接在局域网里管理 TF 卡。
 - **砍掉用不上的模块**（小智 AI 运行时、`weather_city_mcp`、发布工作流和网页构建脚本），给 app 分区腾地方。
 
-当前版本 **v2.0**。支持的功能见下表，变更记录见 [Releases](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-ReflectDesk/releases)。
+当前版本 **v2.1**。支持的功能见下表，变更记录见 [Releases](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-ReflectDesk/releases)。
 
 ## 功能一览
 
@@ -33,9 +33,9 @@ ReflectDesk 源自 [`wickenzh/ESP32-S3-RLCD-4.2`](https://github.com/wickenzh/ES
 | 天气时钟 | 七段大字时间 + 日历 + 联网天气，常驻兜底页 | 可用 |
 | 番茄钟 | 25/5/15 经典节奏，当日统计断电保留 | 可用 |
 | 游戏 | Game Boy 模拟器，蓝牙手柄，电池存档 | 可用 |
-| 阅读 | TXT / EPUB 纯文字，目录、书签、全屏 | 可用 |
+| 阅读 | TXT / EPUB 纯文字，目录、书签、全屏、离线朗读、按键选书 | 可用 |
 | 音乐 | 播放 / 暂停 / 切歌，逐句歌词反白 | 可用 |
-| 新闻 | 今日热榜四分类，走马灯标题 + 简介弹窗 | 可用 |
+| 新闻 | 今日热榜四分类，走马灯标题 + 简介弹窗，gzip 自动同步 | 可用 |
 | 文件服务 | 浏览器管理 TF 卡，上传 / 下载 / 改名 / 删除 | 可用 |
 | 设置 | 页面开关、排序、配网、声音、系统 | 可用 |
 | AI 助手 | Agent 状态与上下文占比，局域网会话详情，语音片段回话 | 可用 |
@@ -172,6 +172,18 @@ ROM 放 TF 卡根目录的 `rom/gb`（设备内为 `/sdcard/rom/gb`，首次进�
 
 目录与书签共用一个弹层，左右切页签、上下选条目，A 跳转、B 关闭。不接手柄也能全程操作：弹层里长按 BOOT 就是加/删书签。BOOT 单击要等 350ms 双击窗口过去才执行，所以翻页比手柄略慢。
 
+**离线朗读**：正文接入 LtVox 端侧 TTS（16 kHz 单声道，模型与权重随固件内置，完全不联网），页尾自动翻页连续朗读，再次长按 KEY 或手柄 START+SELECT 才停止；排版折行不会误加停顿，只按原文段落停顿，跨章跨页无缝接着读。退出/翻页/开弹层/切全屏会自动停播。
+
+| 场景 | 操作 | 效果 |
+|---|---|---|
+| 书库 | KEY 单击 | 循环选下一本 |
+| 书库 | KEY 长按 800ms | 回主菜单 |
+| 书库 | BOOT 单击 | 打开选中的书 |
+| 正文 | KEY 长按 800ms | 开始 / 停止离线朗读 |
+| 正文 | 手柄 START + SELECT 同按 | 开始 / 停止离线朗读 |
+| 正文 | KEY 单击 / 双击 | 回书库 / 打开目录弹层 |
+| 正文 | BOOT 单击 / 双击 / 长按 | 下一页 / 上一页 / 全屏 |
+
 数据和字库都在 TF 卡上，固件不内置书库内容：
 
 ```
@@ -218,7 +230,7 @@ BOOT 单击要等双击窗口（300ms）过去才生效，双击第二下按下�
 | 新闻 | KEY 单击 / 双击 | 下一条 / 下一分类 |
 | 新闻 | KEY 长按 | 回主菜单 |
 
-缓存写在 TF 卡 `/sdcard/news/`，首行是同步时间。手动刷新会拉起 Wi-Fi，同步完按空闲策略自动关闭。
+缓存写在 TF 卡 `/sdcard/news/`，首行是同步时间。手动刷新会拉起 Wi-Fi，同步完按空闲策略自动关闭。抓取走 gzip（单页约 1.1MB 压到 60KB）与软件 AES，四分类一轮约 8 秒；离开新闻页会立刻中止后台同步并释放 2MB 抓页缓冲与 TLS 会话。
 
 ## AI 助手
 
@@ -327,11 +339,11 @@ idf.py -p /dev/cu.usbmodem21101 flash monitor
 
 首次构建由 ESP-IDF 组件管理器按 `dependencies.lock` 拉取依赖（LVGL、esp_audio_codec 等）到 `RLCD_CLOCK/managed_components/`，该目录不入库、需要联网。
 
-固件以 GitHub Release 发布。**推荐直接烧录合并好的单文件镜像 `ReflectDesk_v2.0.bin` 到 `0x0`**，不用再填四个偏移，避免首次刷机填错进不了配网：
+固件以 GitHub Release 发布。**推荐直接烧录合并好的单文件镜像 `ReflectDesk_v2.1.bin` 到 `0x0`**，不用再填四个偏移，避免首次刷机填错进不了配网：
 
 ```bash
 esptool.py --chip esp32s3 -p /dev/cu.usbmodem21101 -b 460800 \
-  --before default_reset --after hard_reset write_flash 0x0 ReflectDesk_v2.0.bin
+  --before default_reset --after hard_reset write_flash 0x0 ReflectDesk_v2.1.bin
 ```
 
 首次刷机或需要清空配置时，先全擦除再烧录：
@@ -339,10 +351,12 @@ esptool.py --chip esp32s3 -p /dev/cu.usbmodem21101 -b 460800 \
 ```bash
 esptool.py --chip esp32s3 -p /dev/cu.usbmodem21101 erase_flash
 esptool.py --chip esp32s3 -p /dev/cu.usbmodem21101 -b 460800 \
-  --before default_reset --after hard_reset write_flash 0x0 ReflectDesk_v2.0.bin
+  --before default_reset --after hard_reset write_flash 0x0 ReflectDesk_v2.1.bin
 ```
 
-Release 里另外保留四个分体产物（`bootloader.bin` / `partition-table.bin` / `ota_data_initial.bin` / `weather_clock.bin`），供只需升级 app 的场景按各自偏移烧写。已有设备升级可只烧 `0x20000` 的 `weather_clock.bin`。本分支不提供 OTA。app 分区 12MiB，v2.0 固件约 6.22MiB，剩余约 5.78MiB（48%）。
+Release 里另外保留四个分体产物（`bootloader.bin` / `partition-table.bin` / `ota_data_initial.bin` / `weather_clock.bin`），供只需升级 app 的场景按各自偏移烧写。已有设备升级可只烧 `0x20000` 的 `weather_clock.bin`。本分支不提供 OTA。app 分区 12MiB，v2.1 固件约 7.72MiB，剩余约 4.28MiB（36%）。
+
+v2.1 把各模块的临时任务栈（EPUB 解析、游戏模拟器与音频、音乐、AI 状态、LAN 服务、新闻同步）统一迁到 PSRAM 静态栈，并在切换模块时回收上一模块的瞬时资源，避免反复进出新闻/阅读/游戏/音乐后出现内存不足。
 
 ## 已知问题
 
