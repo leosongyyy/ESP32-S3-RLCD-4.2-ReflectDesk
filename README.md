@@ -24,7 +24,7 @@ ReflectDesk 源自 [`wickenzh/ESP32-S3-RLCD-4.2`](https://github.com/wickenzh/ES
 - **新增浏览器文件服务**，可以直接在局域网里管理 TF 卡。
 - **砍掉用不上的模块**（小智 AI 运行时、`weather_city_mcp`、发布工作流和网页构建脚本），给 app 分区腾地方。
 
-当前版本 **v2.1**。支持的功能见下表，变更记录见 [Releases](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-ReflectDesk/releases)。
+当前版本 **v2.2**。支持的功能见下表，变更记录见 [Releases](https://github.com/leosongyyy/ESP32-S3-RLCD-4.2-ReflectDesk/releases)。
 
 ## 功能一览
 
@@ -342,11 +342,11 @@ idf.py -p /dev/cu.usbmodem21101 flash monitor
 
 首次构建由 ESP-IDF 组件管理器按 `dependencies.lock` 拉取依赖（LVGL、esp_audio_codec 等）到 `RLCD_CLOCK/managed_components/`，该目录不入库、需要联网。
 
-固件以 GitHub Release 发布。**推荐直接烧录合并好的单文件镜像 `ReflectDesk_v2.1.bin` 到 `0x0`**，不用再填四个偏移，避免首次刷机填错进不了配网：
+固件以 GitHub Release 发布。**推荐直接烧录合并好的单文件镜像 `ReflectDesk_v2.2.bin` 到 `0x0`**，不用再填四个偏移，避免首次刷机填错进不了配网：
 
 ```bash
 esptool.py --chip esp32s3 -p /dev/cu.usbmodem21101 -b 460800 \
-  --before default_reset --after hard_reset write_flash 0x0 ReflectDesk_v2.1.bin
+  --before default_reset --after hard_reset write_flash 0x0 ReflectDesk_v2.2.bin
 ```
 
 首次刷机或需要清空配置时，先全擦除再烧录：
@@ -354,12 +354,12 @@ esptool.py --chip esp32s3 -p /dev/cu.usbmodem21101 -b 460800 \
 ```bash
 esptool.py --chip esp32s3 -p /dev/cu.usbmodem21101 erase_flash
 esptool.py --chip esp32s3 -p /dev/cu.usbmodem21101 -b 460800 \
-  --before default_reset --after hard_reset write_flash 0x0 ReflectDesk_v2.1.bin
+  --before default_reset --after hard_reset write_flash 0x0 ReflectDesk_v2.2.bin
 ```
 
-Release 里另外保留四个分体产物（`bootloader.bin` / `partition-table.bin` / `ota_data_initial.bin` / `weather_clock.bin`），供只需升级 app 的场景按各自偏移烧写。已有设备升级可只烧 `0x20000` 的 `weather_clock.bin`。本分支不提供 OTA。app 分区 12MiB，v2.1 固件约 7.72MiB，剩余约 4.28MiB（36%）。
+Release 里另外保留四个分体产物（`bootloader.bin` / `partition-table.bin` / `ota_data_initial.bin` / `weather_clock.bin`），供只需升级 app 的场景按各自偏移烧写。已有设备升级可只烧 `0x20000` 的 `weather_clock.bin`。本分支不提供 OTA。app 分区 12MiB，v2.2 固件约 7.73MiB，剩余约 4.27MiB（36%）。
 
-v2.1 把各模块的临时任务栈（EPUB 解析、游戏模拟器与音频、音乐、AI 状态、LAN 服务、新闻同步）统一迁到 PSRAM 静态栈，并在切换模块时回收上一模块的瞬时资源，避免反复进出新闻/阅读/游戏/音乐后出现内存不足。
+v2.1 把各模块的临时任务栈（EPUB 解析、游戏模拟器与音频、音乐、AI 状态、LAN 服务、新闻同步）统一迁到 PSRAM 静态栈，并在切换模块时回收上一模块的瞬时资源，避免反复进出新闻/阅读/游戏/音乐后出现内存不足。v2.2 新增设置页「蓝牙设备」多设备绑定管理与手柄导航/弹窗取消改进（详见「蓝牙手柄」一节）。
 
 ## 已知问题
 
